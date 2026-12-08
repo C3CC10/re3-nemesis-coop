@@ -1,0 +1,83 @@
+# ===== Never commit game files =====
+*.exe
+*.dll
+*.pak
+*.dat
+*.bin
+*.sap
+*.adt
+*.rdt
+*.str
+*.avi
+*.wav
+*.xa
+*.bss
+*.ard
+*.emd
+*.tim
+data/
+DATA/
+movie/
+zmovie/
+save/
+*.sav
+
+# Allow your own third-party libs if vendored as source
+!third_party/**
+
+# ===== Build output (Visual Studio / CMake) =====
+build/
+out/
+bin/
+obj/
+Debug/
+Release/
+x86/
+x64/
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.idb
+*.ipch
+*.iobj
+*.ipdb
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# ===== IDE =====
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+
+# ===== Reverse engineering tool files =====
+# Ghidra projects (large, contain the disassembled game)
+*.gpr
+*.rep/
+ghidra_projects/
+# x32dbg databases
+*.dd32
+*.dd64
+# IDA databases
+*.idb
+*.i64
+*.til
+*.nam
+*.id0
+*.id1
+*.id2
+
+# ===== Logs and OS junk =====
+*.log
+*.tmp
+Thumbs.db
+desktop.ini
+.DS_Store
