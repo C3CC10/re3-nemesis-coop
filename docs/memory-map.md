@@ -2,9 +2,16 @@
 
 Notes on where the game keeps its data in memory. Addresses are for the GOG executable; record the exe's SHA-256 so notes stay tied to one build.
 
-**Game exe:** `TODO`  
-**SHA-256:** `TODO`  
-**Classic REbirth:** yes / no (version: `TODO`)
+**Game exe:** `ResidentEvil3.exe` (GOG, 1,287,048 bytes)  
+**SHA-256:** `f6ab367f757e6ee76695bc0d3e26957fb4e0a72a6e29f69cb3bc90efd35123ec`  
+**Classic REbirth:** no  
+**Image base:** `0x400000`, ASLR off — all addresses in the exe are fixed every launch.
+
+| Section | Range |
+| --- | --- |
+| .text (code) | `0x401000`–`0x50947A` |
+| .rdata (constants) | `0x50A000`–`0x513BC8` |
+| .data (globals) | `0x514000`–`0xA63D90` |
 
 ## Player (Jill)
 
@@ -14,7 +21,7 @@ Notes on where the game keeps its data in memory. Addresses are for the GOG exec
 | Position Y | | | |
 | Position Z | | | |
 | Facing angle | | | |
-| Health | | | |
+| Health | `0x00A5CCC0` (`ResidentEvil3.exe+0x65CCC0`) | 2 bytes | Static, in .data. Max 200. Verified: setting 20 shows Danger. |
 | Status (fine/caution/danger/poison) | | | |
 | Current animation | | | |
 
