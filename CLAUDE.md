@@ -24,6 +24,7 @@ Online two-player co-op mod for **Resident Evil 3: Nemesis (1999), GOG PC versio
 
 - `main` = last version that works. Experiments go on their own branch and get merged once the owner has confirmed them in game. Tell the owner when it's time.
 - `ghost-jill-model` (milestone 3 ghost model) was merged into `main` on 2026-12-09.
+- `spawn-without-zombie` (spawn from a copy of Jill's block via the frame hook, respawn per room, shadow fix) was merged into `main` on 2026-12-09.
 
 ## Test routine (the owner does the in-game parts)
 
@@ -32,7 +33,7 @@ Online two-player co-op mod for **Resident Evil 3: Nemesis (1999), GOG PC versio
 3. Launch RE3 from GOG, get into gameplay, open Cheat Engine, attach to `ResidentEvil3.exe`, **Memory View → Tools → Inject DLL** → `build\re3coop.dll`.
 4. Owner presses keys, often records a clip, then reports. Read `build\re3coop.log` afterward (lines are ~1 s apart; `=== Room` lines count seconds).
 
-DLL hotkeys: **F10** spawn the ghost (Jill's model, welded, mirrors her pose; needs a moving zombie in the room) · **F7** log Jill-vs-ghost comparison · **F8** record memory `0xA58000–0xA64000` for 8 s to `build\angle_rec.bin` · **End** unload.
+DLL hotkeys: **F10** spawn the ghost (Jill's model, welded, mirrors her pose) · **F7** log Jill-vs-ghost comparison · **F8** record memory `0xA58000–0xA64000` for 8 s to `build\angle_rec.bin` · **End** unload.
 
 ## Key findings (details in docs/memory-map.md)
 
@@ -48,6 +49,7 @@ DLL hotkeys: **F10** spawn the ghost (Jill's model, welded, mirrors her pose; ne
 
 - **Milestone 3 done (2026-12-09):** F10 spawns a ghost Player 2 that looks like a whole Jill (welded via WeldSetup with her weld blob), follows her 1500 units to the side, and copies her **facing** and **pose** (rotation of each part) every frame. Unload is clean.
 - **Next:** spawn without needing a moving zombie in the room (co-op needs Player 2 in every room). Today a zombie is needed for the game-thread hook and as the clone template. Lead (untested): clone a copy of Jill's block with +0x10C set to her skeleton (+0xE8); her +0x10C is 0, which may be why cloning Jill crashed. The ghost also vanishes on room change (the character list is rebuilt), so it must be re-spawned per room.
+- **Spawning without a zombie (branch `spawn-without-zombie`, merged):** the spawn no longer needs an enemy. **Verified (13:28 clip):** (1) a game-thread hook retargets the 5-byte `call 0x00426730` at `0x0042B8EA` (per-frame gameplay function, just before the character update loop) to the DLL's `FrameHook`. It runs ~30×/s in any room, and End restores it. (2) The clone template is a copy of Jill's own block (0x1D0 bytes, zero-padded to 0x1FC) with her skeleton (+0xE8) put in +0x10C. Whole, welded ghost in an enemy-free room (R100) and again after a door (R101, via F10). Found: the shadow height comes from block +0x122 (floor height), which nothing updated for the ghost, so its shadow stayed at the spawn height. **13:32 build, verified (13:34/13:35 clips):** GhostUpdate copies Jill's +0x122, so the shadow stays under the ghost on stairs. After F10 the frame hook re-spawns the ghost ~1 s after it goes missing, and it reappeared by itself in R101 after the door. Only one door has been tested so far. Known: the ghost stands 1500 units to Jill's side, so it can end up inside walls (test behavior until milestone 4 drives its position). Open questions: does Jill's aim target the ghost (its +0x80 sub-object is registered with kind 2, like an enemy), and do room scripts that count enemies count it?
 - **Then milestone 4:** two PCs connected over ENet; the ghost driven by the other PC's position, facing and pose. The ghost has no gun (Jill's gun-hand and gun parts #4/#22 aren't in its model); revisit then.
 - Ghost parts still hold junk from the zombie clone in fields Jill keeps at 0 (see docs/memory-map.md). No visible effect so far.
 
