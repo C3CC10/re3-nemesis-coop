@@ -153,6 +153,44 @@ static volatile uintptr_t g_ghostBlock = 0;
 static volatile LONG g_ghostCalls = 0;
 static int g_ghostType = -1; // table entry we installed, restored on unload
 
+// Copies Jill's current pose into the ghost's own body parts, every frame.
+// Parts are 0xBC bytes; pointers inside them that point into Jill's part
+// table or Jill's block are rewritten to the ghost's, so the ghost's parts
+// stay self-contained (sharing parts made the game apply the pose twice).
+static volatile LONG g_mirrorPose = 0;
+static volatile bool g_borrowingPartsFlag = false;
+
+static void MirrorJillPose(uintptr_t ghost) {
+    __try {
+        uintptr_t jb = addr::Player;
+        uintptr_t jp = Read<uint32_t>(jb + 0x108);
+        unsigned  jc = Read<uint8_t>(jb + 0x08);
+        uintptr_t gp = Read<uint32_t>(ghost + 0x108);
+        unsigned  gc = Read<uint8_t>(ghost + 0x08);
+        if (!jp || !gp || jc > 32 || gc > 32) return;
+        unsigned n = jc < gc ? jc : gc;
+        uintptr_t jEnd = jp + jc * 0xBC, gEnd = gp + gc * 0xBC;
+        for (unsigned i = 0; i < n; ++i) {
+            for (unsigned k = 0; k < 0xBC; k += 4) {
+                uint32_t v = Read<uint32_t>(jp + i * 0xBC + k);
+                auto dst = reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k);
+                if (v >= jp && v < jEnd) {
+                    uint32_t r = static_cast<uint32_t>(v - jp + gp);
+                    if (r >= gEnd) continue;      // points at a part the ghost lacks: keep its own value
+                    v = r;
+                } else if (v >= jb && v < jb + 0x1FC) {
+                    v = static_cast<uint32_t>(v - jb + ghost);
+                }
+                *dst = v;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool logged = false;
+        if (!logged) { logged = true; Log("[mirror] exception while copying pose, mirroring off.\n"); }
+        InterlockedExchange(&g_mirrorPose, 0);
+    }
+}
+
 static void __cdecl GhostUpdate(uintptr_t block) {
     if (InterlockedIncrement(&g_ghostCalls) == 1)
         Log("[ghost] Update running on game thread %lu for block 0x%08X\n",
@@ -164,6 +202,7 @@ static void __cdecl GhostUpdate(uintptr_t block) {
     *pos(block, off::X) = *pos(addr::Player, off::X) + 1500;
     *pos(block, off::Y) = *pos(addr::Player, off::Y);
     *pos(block, off::Z) = *pos(addr::Player, off::Z);
+    if (g_mirrorPose && !g_borrowingPartsFlag) MirrorJillPose(block);
 }
 
 // EXPERIMENT (milestone 3): clone Jill's block to spawn a second Jill.
@@ -224,11 +263,13 @@ static void ToggleBorrowParts() {
         *count = Read<uint8_t>(addr::Player + 0x08);
         *parts = Read<uint32_t>(addr::Player + 0x108);
         g_borrowingParts = true;
+        g_borrowingPartsFlag = true;
         Log("[F11] Ghost now uses Jill's parts (0x%08X, %u parts).\n", *parts, *count);
     } else {
         *parts = g_ghostOwnParts;
         *count = ownCount;
         g_borrowingParts = false;
+        g_borrowingPartsFlag = false;
         Log("[F11] Ghost back to its own parts (0x%08X).\n", *parts);
     }
 }
@@ -307,6 +348,10 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     if (g_spawnJillModel) {
         DumpParts("jill ", addr::Player);
         DumpParts("ghost", block);
+        InterlockedExchange(&g_mirrorPose, 1);
+        Log("[mirror] Ghost now copies Jill's pose every frame.\n");
+    } else {
+        InterlockedExchange(&g_mirrorPose, 0);
     }
     Log("[spawn] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
         GetCurrentThreadId(), static_cast<unsigned>(block), static_cast<unsigned>(enemy));
@@ -417,6 +462,7 @@ static DWORD WINAPI MainThread(LPVOID module) {
         reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_wrappedType] = g_wrappedOriginal;
         Log("Removed pending spawn wrapper.\n");
     }
+    InterlockedExchange(&g_mirrorPose, 0);
     if (g_borrowingParts && g_ghostBlock) {
         *reinterpret_cast<volatile uint32_t*>(g_ghostBlock + 0x108) = g_ghostOwnParts;
         g_borrowingParts = false;
