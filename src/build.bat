@@ -30,7 +30,7 @@ if errorlevel 1 (
 
 :build
 if not exist ..\build mkdir ..\build
-cl /nologo /O2 /LD /EHsc /W3 re3coop.cpp /Fo..\build\ /Fe..\build\re3coop.dll user32.lib
+cl /nologo /O2 /LD /EHsc /W3 re3coop.cpp /Fo..\build\ /Fe..\build\re3coop.dll user32.lib ws2_32.lib
 if errorlevel 1 (
     echo BUILD FAILED
     exit /b 1

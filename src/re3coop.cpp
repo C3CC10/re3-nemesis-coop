@@ -1,8 +1,13 @@
-// re3coop.cpp - Milestone 2: read RE3 game state from inside the game.
+// re3coop.cpp - RE3 online co-op: state reader, ghost Player 2, network link.
 // Target: GOG ResidentEvil3.exe (SHA-256 f6ab367f...123ec), 32-bit.
 // Build as a 32-bit DLL (see build.bat). Inject with Cheat Engine:
 // Memory View -> Tools -> Inject DLL. Press END in-game to unload.
 
+// Winsock headers must come before windows.h (windows.h pulls in the old
+// winsock.h otherwise, and the two clash).
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <cstdio>
 #include <cstdint>
@@ -209,6 +214,264 @@ static void MirrorJillPose(uintptr_t ghost) {
     }
 }
 
+// ---- Network (milestone 4): Jill's state to and from the other PC ----------
+// Every gameplay frame (game thread, from FrameHook) we send one UDP packet
+// with local Jill's state to the peer and read every packet that arrived; the
+// ghost shows the newest. UDP suits this: each packet replaces the one before,
+// so a lost or late packet is simply skipped instead of holding up the rest.
+// Everything runs on the game thread, so the game's memory can't change under
+// us while we read or write it. Settings: re3coop.ini next to the DLL.
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+constexpr uint32_t kPacketMagic   = 0x4F433352; // bytes "R3CO"
+constexpr uint16_t kPacketVersion = 1;
+constexpr int  kNetParts          = 24;   // Jill has 23 parts
+constexpr int  kPartPoseSize      = 0x14; // part +0x14..+0x27: local rotation
+constexpr LONG kPeerTimeoutFrames = 60;   // ~2 s without packets: freeze the ghost
+constexpr int  kDefaultPort       = 27300;
+// Our own packets coming back (loopback test) are shown this far to the
+// side, so the ghost doesn't stand inside Jill.
+constexpr int32_t kLoopbackOffsetX = 1500;
+
+#pragma pack(push, 1)
+struct StatePacket {
+    uint32_t magic;          // kPacketMagic
+    uint16_t version;        // kPacketVersion
+    uint8_t  partCount;      // valid entries in parts[]
+    uint8_t  reserved;
+    uint32_t session;        // random per DLL load, tells our own echo apart
+    uint32_t seq;            // +1 per packet, to skip late (out of order) ones
+    int16_t  stage, room;
+    int32_t  x, y, z;        // block +0x34 / +0x38 / +0x3C
+    int16_t  floor;          // block +0x122
+    int16_t  angles[3];      // block +0x6C / +0x6E / +0x70
+    uint8_t  parts[kNetParts][kPartPoseSize];
+};
+#pragma pack(pop)
+
+static SOCKET      g_sock = INVALID_SOCKET;
+static sockaddr_in g_peerAddr = {};
+static uint32_t    g_session = 0;
+static uint32_t    g_sendSeq = 0;
+static volatile LONG g_netSent = 0, g_netReceived = 0, g_netDropped = 0;
+// Newest packet from the peer. Written and read on the game thread only
+// (PrintState just peeks at it for the status line).
+static StatePacket g_peer = {};
+static bool        g_havePeer = false;
+static LONG        g_peerFrame = 0; // g_hookFrames when it arrived
+
+static bool NetReady() { return g_sock != INVALID_SOCKET; }
+
+// Status line for the once-per-second state print (main thread; the peer
+// fields may be mid-update, which is fine for a display).
+static void PrintNetStatus() {
+    if (!NetReady()) return;
+    if (g_havePeer)
+        Log("Net: sent %ld, received %ld, dropped %ld | peer in R%X%02X, last packet %ld frames ago\n",
+            g_netSent, g_netReceived, g_netDropped, g_peer.stage + 1, g_peer.room,
+            g_hookFrames - g_peerFrame);
+    else
+        Log("Net: sent %ld, received %ld, dropped %ld | nothing from the peer yet\n",
+            g_netSent, g_netReceived, g_netDropped);
+}
+
+// Reads re3coop.ini (creates it with loopback defaults the first time),
+// opens a non-blocking UDP socket on the local port and sets the peer address.
+static void NetInit(HMODULE module) {
+    char ini[MAX_PATH];
+    GetModuleFileNameA(module, ini, MAX_PATH);
+    char* dot = strrchr(ini, '.');
+    if (dot) strcpy_s(dot, ini + MAX_PATH - dot, ".ini");
+    if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES) {
+        FILE* f = nullptr;
+        fopen_s(&f, ini, "w");
+        if (f) {
+            fprintf(f,
+                "; re3coop network settings. Edit, then inject the DLL again.\n"
+                "[net]\n"
+                "; UDP port this PC listens on.\n"
+                "port=%d\n"
+                "; The other PC as IP:port. 127.0.0.1 with this PC's own port is the\n"
+                "; loopback test: the ghost shows your own movement, %d units to the side.\n"
+                "peer=127.0.0.1:%d\n", kDefaultPort, kLoopbackOffsetX, kDefaultPort);
+            fclose(f);
+            Log("[net] Created %s with loopback settings.\n", ini);
+        }
+    }
+    int localPort = static_cast<int>(GetPrivateProfileIntA("net", "port", kDefaultPort, ini));
+    char peer[128] = {};
+    GetPrivateProfileStringA("net", "peer", "127.0.0.1:27300", peer, sizeof(peer), ini);
+
+    char* colon = strrchr(peer, ':');
+    int peerPort = colon ? atoi(colon + 1) : 0;
+    if (colon) *colon = '\0';
+    g_peerAddr.sin_family = AF_INET;
+    g_peerAddr.sin_port = htons(static_cast<u_short>(peerPort));
+    if (!colon || peerPort <= 0 || peerPort > 65535 || localPort <= 0 || localPort > 65535 ||
+        inet_pton(AF_INET, peer, &g_peerAddr.sin_addr) != 1) {
+        Log("[net] Bad settings in %s (port=%d, peer=%s). Network off.\n", ini, localPort, peer);
+        return;
+    }
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { Log("[net] WSAStartup failed. Network off.\n"); return; }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        Log("[net] socket() failed (%d). Network off.\n", WSAGetLastError());
+        WSACleanup();
+        return;
+    }
+    sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY); // any network card, so the other PC can reach us
+    local.sin_port = htons(static_cast<u_short>(localPort));
+    if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
+        Log("[net] Can't use UDP port %d (error %d; is the DLL already injected?). Network off.\n",
+            localPort, WSAGetLastError());
+        closesocket(s);
+        WSACleanup();
+        return;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking); // recvfrom returns at once when nothing arrived
+    // Windows quirk: after sending to a port nobody listens on (the other PC
+    // isn't running yet), the next recvfrom fails with WSAECONNRESET. Turn
+    // that off; for UDP it means nothing.
+    BOOL reportReset = FALSE;
+    DWORD bytes = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &reportReset, sizeof(reportReset), nullptr, 0, &bytes, nullptr, nullptr);
+
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    g_session = t.LowPart ^ (GetCurrentProcessId() << 16) ^ GetTickCount();
+    g_sock = s;
+    bool loopback = g_peerAddr.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && peerPort == localPort;
+    Log("[net] UDP port %d open, sending to %s:%d, session %08X.%s\n", localPort, peer, peerPort,
+        g_session, loopback ? " Loopback test: the ghost shows your own movement." : "");
+}
+
+static void NetShutdown() {
+    if (g_sock == INVALID_SOCKET) return;
+    SOCKET s = g_sock;
+    g_sock = INVALID_SOCKET;
+    closesocket(s);
+    WSACleanup();
+}
+
+// Game thread: one packet with local Jill's current state.
+static void NetSendLocalState() {
+    StatePacket p = {};
+    p.magic = kPacketMagic;
+    p.version = kPacketVersion;
+    p.session = g_session;
+    p.seq = ++g_sendSeq;
+    __try {
+        uintptr_t jb = addr::Player;
+        p.stage = Read<int16_t>(addr::Stage);
+        p.room  = Read<int16_t>(addr::Room);
+        p.x = Read<int32_t>(jb + off::X);
+        p.y = Read<int32_t>(jb + off::Y);
+        p.z = Read<int32_t>(jb + off::Z);
+        p.floor = Read<int16_t>(jb + off::Floor);
+        for (int k = 0; k < 3; ++k) p.angles[k] = Read<int16_t>(jb + 0x6C + k * 2);
+        uintptr_t parts = Read<uint32_t>(jb + 0x108);
+        unsigned  n     = Read<uint8_t>(jb + 0x08);
+        if (!parts || n > 32) n = 0;
+        if (n > kNetParts) n = kNetParts;
+        p.partCount = static_cast<uint8_t>(n);
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(p.parts[i], reinterpret_cast<const void*>(parts + i * 0xBC + 0x14), kPartPoseSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return; // Jill's block unreadable this frame (shouldn't happen)
+    }
+    int r = sendto(g_sock, reinterpret_cast<const char*>(&p), sizeof(p), 0,
+                   reinterpret_cast<const sockaddr*>(&g_peerAddr), sizeof(g_peerAddr));
+    if (r == sizeof(p)) InterlockedIncrement(&g_netSent);
+}
+
+// Game thread: read every packet waiting in the socket, keep the newest.
+static void NetReceive() {
+    for (int i = 0; i < 64; ++i) {
+        StatePacket p;
+        sockaddr_in from = {};
+        int fromLen = sizeof(from);
+        int r = recvfrom(g_sock, reinterpret_cast<char*>(&p), sizeof(p), 0,
+                         reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (r == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAEWOULDBLOCK) break; // nothing more right now
+            if (e == WSAEMSGSIZE || e == WSAECONNRESET) { InterlockedIncrement(&g_netDropped); continue; }
+            static bool logged = false;
+            if (!logged) { logged = true; Log("[net] recvfrom error %d.\n", e); }
+            break;
+        }
+        if (r != sizeof(p) || p.magic != kPacketMagic || p.version != kPacketVersion ||
+            p.partCount > kNetParts) {
+            InterlockedIncrement(&g_netDropped); // not ours, or another version of the DLL
+            continue;
+        }
+        bool sameSender = g_havePeer && p.session == g_peer.session;
+        if (sameSender && static_cast<int32_t>(p.seq - g_peer.seq) <= 0) {
+            InterlockedIncrement(&g_netDropped); // older than what we have: arrived late
+            continue;
+        }
+        if (!sameSender) {
+            char ip[32] = "?";
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            Log("[net] Receiving from %s:%u, session %08X%s\n", ip, ntohs(from.sin_port), p.session,
+                p.session == g_session ? " (our own packets: loopback test)" : "");
+        }
+        g_peer = p;
+        g_havePeer = true;
+        g_peerFrame = g_hookFrames;
+        InterlockedIncrement(&g_netReceived);
+    }
+}
+
+// Ghost update with the network on: show the newest peer state. If there is
+// none, it's too old, or the peer is in another room, the ghost keeps its
+// last pose (hiding it there is a later step).
+static void ApplyPeerState(uintptr_t ghost) {
+    enum { kShowing, kNoData, kStale, kOtherRoom };
+    static int lastStatus = -1;
+    int status = kShowing;
+    if (!g_havePeer) status = kNoData;
+    else if (g_hookFrames - g_peerFrame > kPeerTimeoutFrames) status = kStale;
+    else if (g_peer.stage != Read<int16_t>(addr::Stage) || g_peer.room != Read<int16_t>(addr::Room))
+        status = kOtherRoom;
+    if (status != lastStatus) {
+        lastStatus = status;
+        switch (status) {
+        case kShowing:   Log("[net] Ghost shows the peer.\n"); break;
+        case kNoData:    Log("[net] Ghost waits: nothing received yet.\n"); break;
+        case kStale:     Log("[net] Ghost frozen: no packets for %ld frames.\n", kPeerTimeoutFrames); break;
+        case kOtherRoom: Log("[net] Ghost frozen: the peer is in R%X%02X.\n", g_peer.stage + 1, g_peer.room); break;
+        }
+    }
+    if (status != kShowing) return;
+
+    __try {
+        int32_t dx = (g_peer.session == g_session) ? kLoopbackOffsetX : 0;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::X) = g_peer.x + dx;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::Y) = g_peer.y;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::Z) = g_peer.z;
+        *reinterpret_cast<volatile int16_t*>(ghost + off::Floor) = g_peer.floor;
+        for (int k = 0; k < 3; ++k)
+            *reinterpret_cast<volatile int16_t*>(ghost + 0x6C + k * 2) = g_peer.angles[k];
+        uintptr_t gp = Read<uint32_t>(ghost + 0x108);
+        unsigned  gc = Read<uint8_t>(ghost + 0x08);
+        if (!gp || gc > 32) return;
+        unsigned n = g_peer.partCount < gc ? g_peer.partCount : gc;
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(reinterpret_cast<void*>(gp + i * 0xBC + 0x14), g_peer.parts[i], kPartPoseSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool logged = false;
+        if (!logged) { logged = true; Log("[net] Exception while applying the peer's state.\n"); }
+    }
+}
+
 static void DumpParts(const char* label, uintptr_t block); // defined below
 
 // F7: compare Jill and the ghost right now (parts + first 0x100 bytes of the blocks).
@@ -283,7 +546,9 @@ static void __cdecl GhostUpdate(uintptr_t block) {
     if (InterlockedIncrement(&g_ghostCalls) == 1)
         Log("[ghost] Update running on game thread %lu for block 0x%08X\n",
             GetCurrentThreadId(), static_cast<unsigned>(block));
-    // Test behavior: follow Jill, 1500 units to her side.
+    if (NetReady()) { ApplyPeerState(block); return; }
+
+    // Network off: follow local Jill, 1500 units to her side (milestone 3 test).
     auto pos = [](uintptr_t b, uintptr_t o) {
         return reinterpret_cast<volatile int32_t*>(b + o);
     };
@@ -418,7 +683,10 @@ static bool DoSpawnOnGameThread(bool verbose) {
     uint32_t jillFlags = Read<uint32_t>(addr::Player);
     uint8_t  jill47    = Read<uint8_t>(addr::Player + 0x47);
     *reinterpret_cast<uint32_t*>(source) |= 1;
-    source[0x47] &= 0x7F;
+    // +0x47 bit 6: Jill's aim and weapon hit checks (0x00452930 and others
+    // test +0x47 & 0xC0) skip characters with it set. Enemies set it on
+    // themselves while they can't be hit. The update loop only checks bit 7.
+    source[0x47] = static_cast<uint8_t>((source[0x47] & 0x7F) | 0x40);
 
     // The clone builds the body parts from the mesh at +0x14 (part count in the
     // byte before it) and the skeleton header at +0x10C. Jill's mesh is already
@@ -521,6 +789,10 @@ static void __cdecl FrameHook() {
     reinterpret_cast<void(__cdecl*)()>(addr::FrameHookTarget)();
     if (InterlockedIncrement(&g_hookFrames) == 1)
         Log("[hook] Frame hook running on game thread %lu\n", GetCurrentThreadId());
+    if (NetReady()) {
+        NetReceive();
+        NetSendLocalState();
+    }
 
     if (g_spawnPending && InterlockedExchange(&g_spawnPending, 0)) {
         if (DoSpawnOnGameThread(true)) {
@@ -631,6 +903,7 @@ static DWORD WINAPI MainThread(LPVOID module) {
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
+    NetInit(static_cast<HMODULE>(module)); // before the hook, which uses the socket
     g_hookInstalled = RetargetCall(addr::FrameHookSite, addr::FrameHookTarget,
                                    reinterpret_cast<uintptr_t>(&FrameHook));
     Log(g_hookInstalled ? "[hook] Game-thread hook installed at 0x%08X.\n"
@@ -654,7 +927,7 @@ static DWORD WINAPI MainThread(LPVOID module) {
         bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         if (f8Down && !f8WasDown) RecordRegion(static_cast<HMODULE>(module));
         f8WasDown = f8Down;
-        if (tick % 20 == 0) PrintState();
+        if (tick % 20 == 0) { PrintState(); PrintNetStatus(); }
         ++tick;
         Sleep(50);
     }
@@ -685,6 +958,12 @@ static DWORD WINAPI MainThread(LPVOID module) {
         Log("Ghost update replaced with a no-op (ghost freezes until the room changes).\n");
     }
     Sleep(200); // let any in-progress call to our code finish before unloading
+    // The game thread no longer calls us, so the socket can go (unless the
+    // hook couldn't be removed: then FrameHook still runs and uses it).
+    if (safeToFree) {
+        NetShutdown();
+        Log("Network closed.\n");
+    }
     FILE* log = g_log;
     g_log = nullptr;
     if (log) fclose(log);

@@ -101,6 +101,12 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 - The ghost disappears on a room change (the list is rebuilt). After F10 the DLL re-spawns it 30 gameplay frames (~1 s) after it goes missing from the list. **Verified 13:34:** R100 → R101, re-spawned by itself in list slot 2.
 - The frame hook doesn't run during the door animation (the frame counter stood still across the room change), so nothing of ours runs while the next room loads.
 
+### Aim targets (found 2026-12-09)
+
+- Jill locked her aim onto the ghost (13:40 clip). The target picker is `0x00452930(block, …)`, called from `0x0046441A`/`0x00464430`/`0x00464517`. It walks list slots 2+ and skips a character unless: flags (+0x00) bit 0 is set, **`+0x47 & 0xC0` is 0**, and health (+0xCC) ≥ 0. Then it does a distance and line-of-sight check, using the part at +0x121. It writes the nearest target to **block +0x110**, or the block itself if there is none. That's why Jill's +0x110 normally points at Jill.
+- **+0x47 bit 6 (0x40) = not a target.** Seven other weapon/hit search functions test the same `0xC0` mask (`0x00452E4D`, `0x004538AA`, `0x00454DE2`, `0x0045502F`, `0x004559DF`, `0x0046394D`, `0x00464DC9`), and `0x00460BE2` tests `0xE0`. Enemy code sets bit 6 on itself while it can't be hit, and clears it with `and word [+46h], 0BFFFh`. The character update loop only tests bit 7, so a character with bit 6 set still updates.
+- The ghost's template now gets +0x47 bit 6 set. **Verified (13:49 clip):** the ghost's +0x47 = 0x40, and Jill aims straight ahead next to it instead of locking onto it.
+
 ### Per-character shadows
 
 - Block +0x160 → a 0x68-byte entry in the shadow table at `0x00A5D0F8` (50 entries; flag byte at entry +0x0E, 0 = free). `0x00456DB0` claims one (the post-clone "SetupCollision" call is really this): entry +0x14 = pointer to the block's position (+0x34), +0x04 = size (`0x012C0190`).
