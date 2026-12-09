@@ -183,8 +183,55 @@ static int RecordException(EXCEPTION_POINTERS* ep) {
 // self-duplicating enemies clone themselves), then unwraps itself.
 using UpdateFn = void(__cdecl*)(uintptr_t block);
 static volatile LONG g_spawnPending = 0;
+static volatile LONG g_spawnJillModel = 0; // F10: give the ghost Jill's mesh + skeleton
 static uint8_t   g_wrappedType = 0;
 static uintptr_t g_wrappedOriginal = 0;
+
+// Logs a character's body-part table (block + 0x108, count in block + 0x08,
+// 0xBC bytes per part). Fields as written by the model builder at 0x435F30.
+static void DumpParts(const char* label, uintptr_t block) {
+    __try {
+        uint8_t count = Read<uint8_t>(block + 0x08);
+        uintptr_t parts = Read<uint32_t>(block + 0x108);
+        Log("[parts] %s block 0x%08X: %u parts at 0x%08X, mesh 0x%08X, skel 0x%08X / 0x%08X\n",
+            label, static_cast<unsigned>(block), count, static_cast<unsigned>(parts),
+            Read<uint32_t>(block + 0x14), Read<uint32_t>(block + 0x10C), Read<uint32_t>(block + 0xE8));
+        if (count > 32) count = 32;
+        for (unsigned i = 0; i < count; ++i) {
+            uintptr_t p = parts + i * 0xBC;
+            Log("[parts] %s #%2u mesh 0x%08X off (%6d,%6d,%6d) link 0x%08X parent 0x%08X\n",
+                label, i, Read<uint32_t>(p + 0x08),
+                Read<int32_t>(p + 0x28), Read<int32_t>(p + 0x2C), Read<int32_t>(p + 0x30),
+                Read<uint32_t>(p + 0x6C), Read<uint32_t>(p + 0xA4));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[parts] %s: unreadable\n", label);
+    }
+}
+
+// F11: let the ghost borrow the real Jill's body parts (toggle).
+static uint32_t g_ghostOwnParts = 0;
+static bool g_borrowingParts = false;
+
+static void ToggleBorrowParts() {
+    if (!g_ghostBlock) { Log("[F11] No ghost yet. Spawn one with F10 first.\n"); return; }
+    auto parts = reinterpret_cast<volatile uint32_t*>(g_ghostBlock + 0x108);
+    auto count = reinterpret_cast<volatile uint8_t*>(g_ghostBlock + 0x08);
+    static uint8_t ownCount = 0;
+    if (!g_borrowingParts) {
+        g_ghostOwnParts = *parts;
+        ownCount = *count;
+        *count = Read<uint8_t>(addr::Player + 0x08);
+        *parts = Read<uint32_t>(addr::Player + 0x108);
+        g_borrowingParts = true;
+        Log("[F11] Ghost now uses Jill's parts (0x%08X, %u parts).\n", *parts, *count);
+    } else {
+        *parts = g_ghostOwnParts;
+        *count = ownCount;
+        g_borrowingParts = false;
+        Log("[F11] Ghost back to its own parts (0x%08X).\n", *parts);
+    }
+}
 
 static void DoSpawnOnGameThread(uintptr_t enemy) {
     using CloneFn = uintptr_t(__cdecl*)(uintptr_t source);
@@ -202,6 +249,22 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     static uint8_t source[0x1FC];
     memcpy(source, reinterpret_cast<const void*>(enemy), sizeof(source));
     source[off::Type] = ghostType;
+
+    if (g_spawnJillModel) {
+        // The clone builds the body parts from the mesh at +0x14 (part count
+        // in the byte before it) and the skeleton header at +0x10C. Jill keeps
+        // her skeleton header at +0xE8 instead.
+        uint32_t jillMesh = Read<uint32_t>(addr::Player + 0x14);
+        uint32_t jillSkel = Read<uint32_t>(addr::Player + 0xE8);
+        uint32_t zMesh = *reinterpret_cast<uint32_t*>(source + 0x14);
+        Log("[F10] Zombie mesh 0x%08X (%u parts), skeleton 0x%08X\n",
+            zMesh, Read<uint8_t>(zMesh - 4), *reinterpret_cast<uint32_t*>(source + 0x10C));
+        Log("[F10] Jill   mesh 0x%08X (%u parts), skeleton 0x%08X\n",
+            jillMesh, Read<uint8_t>(jillMesh - 4), jillSkel);
+        if (!jillMesh || !jillSkel) { Log("[F10] Jill's model pointers are null. Aborting.\n"); return; }
+        *reinterpret_cast<uint32_t*>(source + 0x14)  = jillMesh;
+        *reinterpret_cast<uint32_t*>(source + 0x10C) = jillSkel;
+    }
 
     uintptr_t block = 0;
     __try {
@@ -239,8 +302,13 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     }
 
     g_ghostBlock = block;
+    g_borrowingParts = false;
     InterlockedExchange(&g_watchCrashes, 1);
-    Log("[F9] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
+    if (g_spawnJillModel) {
+        DumpParts("jill ", addr::Player);
+        DumpParts("ghost", block);
+    }
+    Log("[spawn] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
         GetCurrentThreadId(), static_cast<unsigned>(block), static_cast<unsigned>(enemy));
 }
 
@@ -252,7 +320,7 @@ static void __cdecl SpawnWrapper(uintptr_t block) {
     reinterpret_cast<UpdateFn>(g_wrappedOriginal)(block);
 }
 
-static void RequestSpawn() {
+static void RequestSpawn(bool jillModel) {
     if (g_ghostBlock) {
         // Is the old ghost still in the character list?
         bool present = false;
@@ -306,6 +374,7 @@ static void RequestSpawn() {
         return;
     }
 
+    InterlockedExchange(&g_spawnJillModel, jillModel ? 1 : 0);
     InterlockedExchange(&g_spawnPending, 1);
     table[g_wrappedType] = reinterpret_cast<uintptr_t>(&SpawnWrapper);
     Log("[F9] Spawn requested: slot %d (type 0x%02X, HP %d) is moving. Wrapped its update (0x%08X).\n",
@@ -322,15 +391,21 @@ static DWORD WINAPI MainThread(LPVOID module) {
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
-    Log("F9 = experiment: spawn ghost by cloning the first enemy (milestone 3).\n");
+    Log("F9 = zombie ghost. F10 = ghost with Jill's model. F11 = ghost borrows Jill's body parts (toggle).\n");
 
     // Check the END key every 50 ms; print the state once per second.
     int tick = 0;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
-        static bool f9WasDown = false;
-        bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        if (f9Down && !f9WasDown) RequestSpawn();
-        f9WasDown = f9Down;
+        static bool f9WasDown = false, f10WasDown = false;
+        bool f9Down  = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
+        bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        if (f9Down  && !f9WasDown)  RequestSpawn(false);
+        if (f10Down && !f10WasDown) RequestSpawn(true);
+        f9WasDown = f9Down; f10WasDown = f10Down;
+        static bool f11WasDown = false;
+        bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+        if (f11Down && !f11WasDown) ToggleBorrowParts();
+        f11WasDown = f11Down;
         if (tick % 20 == 0) PrintState();
         ++tick;
         Sleep(50);
@@ -341,6 +416,10 @@ static DWORD WINAPI MainThread(LPVOID module) {
     if (InterlockedExchange(&g_spawnPending, 0) && g_wrappedOriginal) {
         reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_wrappedType] = g_wrappedOriginal;
         Log("Removed pending spawn wrapper.\n");
+    }
+    if (g_borrowingParts && g_ghostBlock) {
+        *reinterpret_cast<volatile uint32_t*>(g_ghostBlock + 0x108) = g_ghostOwnParts;
+        g_borrowingParts = false;
     }
     if (g_ghostType >= 0) {
         // Leave a room with the ghost before unloading: until the room is
