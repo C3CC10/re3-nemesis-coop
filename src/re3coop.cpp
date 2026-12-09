@@ -6,6 +6,32 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstdarg>
+#include <cstring>
+
+// ---- Logging: console + build\re3coop.log (survives crashes) -------------
+static FILE* g_log = nullptr;
+
+static void OpenLog(HMODULE module) {
+    char path[MAX_PATH];
+    GetModuleFileNameA(module, path, MAX_PATH);
+    char* dot = strrchr(path, '.');
+    if (dot) strcpy_s(dot, path + MAX_PATH - dot, ".log");
+    fopen_s(&g_log, path, "w");
+}
+
+static void Log(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vprintf(fmt, args);
+    va_end(args);
+    if (g_log) {
+        va_start(args, fmt);
+        vfprintf(g_log, fmt, args);
+        va_end(args);
+        fflush(g_log);
+    }
+}
 
 // ---- Addresses (see docs/memory-map.md) ------------------------------------
 namespace addr {
@@ -14,6 +40,21 @@ namespace addr {
     constexpr uintptr_t CharListEnd = 0x00A5CE6C; // pointer to end of the list
     constexpr uintptr_t Stage       = 0x00A61FA6; // int16, 0-based
     constexpr uintptr_t Room        = 0x00A61FA8; // int16
+    // Game function: clones a character block into the next free list slot
+    // and returns the new block. cdecl, one argument: source block pointer.
+    constexpr uintptr_t CloneCharacter = 0x00458080;
+    constexpr uintptr_t RoomHeap       = 0x00A5C8A0; // next free room memory
+    constexpr uintptr_t CharCounter    = 0x00A5CBEF; // byte
+    // Per-type update functions for list characters (slots 1+), indexed by
+    // the type byte. Called every frame from the loop at 0x0042B978 as
+    // cdecl void fn(block*). Jill's type has no entry here.
+    constexpr uintptr_t TypeUpdateTable = 0x00A5E508;
+    // Setup the game runs right after every clone (see 0x0048B7C4):
+    constexpr uintptr_t SetupCollision  = 0x00456DB0; // cdecl (blk+0x160, 0, size, 0, blk+0x34)
+    constexpr uintptr_t RegisterSubObj  = 0x0045C340; // cdecl (blk+0x80, 0)
+    // A single 'ret' (0xC3) inside the game's code. Used as a do-nothing
+    // update function on unload, so a leftover ghost just freezes in place.
+    constexpr uintptr_t GameRet         = 0x004637A5;
 }
 
 // ---- Offsets inside a character block (same for Jill and enemies) ----------
@@ -64,41 +105,253 @@ static void PrintState() {
     int count = (end >= first) ? static_cast<int>((end - first) / 4) : 0;
     if (count > kMaxSlots - kFirstEnemySlot) count = 0; // list not ready
 
-    printf("\n=== Room R%X%02X | Jill HP %d | pos (%d, %d, %d) ===\n",
+    Log("\n=== Room R%X%02X | Jill HP %d | pos (%d, %d, %d) ===\n",
            stage + 1, room, jill.health, jill.x, jill.y, jill.z);
-    printf("Characters after Jill's slots: %d\n", count);
+    Log("Characters after Jill's slots: %d\n", count);
 
     for (int i = 0; i < count; ++i) {
         int slot = kFirstEnemySlot + i;
         uintptr_t block = Read<uint32_t>(addr::CharList + slot * 4);
         Character c{};
         if (block && ReadCharacter(block, c)) {
-            printf("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)%s\n",
+            Log("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)%s\n",
                    slot, c.type, c.health, c.x, c.y, c.z,
                    c.health < 0 ? "  [dead]" : "");
         } else {
-            printf("  slot %2d  (unreadable)\n", slot);
+            Log("  slot %2d  (unreadable)\n", slot);
         }
     }
 }
 
+// ---- Crash reporter: logs access violations on ANY thread after F9 -------
+static volatile LONG g_watchCrashes = 0;
+static PVOID g_vehHandle = nullptr;
+
+static LONG CALLBACK CrashReporter(EXCEPTION_POINTERS* ep) {
+    if (!g_watchCrashes) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    CONTEXT* c = ep->ContextRecord;
+    ULONG_PTR rw   = ep->ExceptionRecord->ExceptionInformation[0];
+    ULONG_PTR bad  = ep->ExceptionRecord->ExceptionInformation[1];
+    uintptr_t ret  = 0;
+    __try { ret = *reinterpret_cast<uint32_t*>(c->Esp); } __except (1) {}
+
+    Log("\n[CRASH] access violation (%s 0x%08X) at 0x%08X, thread %lu\n",
+        rw ? "write" : "read", static_cast<unsigned>(bad),
+        static_cast<unsigned>(c->Eip), GetCurrentThreadId());
+    Log("[CRASH] eax=%08X ebx=%08X ecx=%08X edx=%08X\n",
+        c->Eax, c->Ebx, c->Ecx, c->Edx);
+    Log("[CRASH] esi=%08X edi=%08X ebp=%08X esp=%08X [esp]=%08X\n",
+        c->Esi, c->Edi, c->Ebp, c->Esp, static_cast<unsigned>(ret));
+    return EXCEPTION_CONTINUE_SEARCH; // let the game handle (or die) as usual
+}
+
+// ---- Ghost Player 2: our update function, run by the game every frame -----
+static volatile uintptr_t g_ghostBlock = 0;
+static volatile LONG g_ghostCalls = 0;
+static int g_ghostType = -1; // table entry we installed, restored on unload
+
+static void __cdecl GhostUpdate(uintptr_t block) {
+    if (InterlockedIncrement(&g_ghostCalls) == 1)
+        Log("[ghost] Update running on game thread %lu for block 0x%08X\n",
+            GetCurrentThreadId(), static_cast<unsigned>(block));
+    // Test behavior: follow Jill, 1500 units to her side.
+    auto pos = [](uintptr_t b, uintptr_t o) {
+        return reinterpret_cast<volatile int32_t*>(b + o);
+    };
+    *pos(block, off::X) = *pos(addr::Player, off::X) + 1500;
+    *pos(block, off::Y) = *pos(addr::Player, off::Y);
+    *pos(block, off::Z) = *pos(addr::Player, off::Z);
+}
+
+// EXPERIMENT (milestone 3): clone Jill's block to spawn a second Jill.
+// Runs on our own thread for now. On an exception, logs where it happened
+// and rolls back the list so the game doesn't trip over a half-built clone.
+static DWORD g_exCode = 0;
+static uintptr_t g_exAddr = 0;
+
+static int RecordException(EXCEPTION_POINTERS* ep) {
+    g_exCode = ep->ExceptionRecord->ExceptionCode;
+    g_exAddr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// The spawn runs on the GAME thread: F9 wraps the first enemy's update
+// function; on the next frame the wrapper spawns the ghost (the same place
+// self-duplicating enemies clone themselves), then unwraps itself.
+using UpdateFn = void(__cdecl*)(uintptr_t block);
+static volatile LONG g_spawnPending = 0;
+static uint8_t   g_wrappedType = 0;
+static uintptr_t g_wrappedOriginal = 0;
+
+static void DoSpawnOnGameThread(uintptr_t enemy) {
+    using CloneFn = uintptr_t(__cdecl*)(uintptr_t source);
+    using CollisionFn = void(__cdecl*)(uintptr_t, int, uint32_t, int, uintptr_t);
+    using RegisterFn = void(__cdecl*)(uintptr_t, int);
+    auto clone        = reinterpret_cast<CloneFn>(addr::CloneCharacter);
+    auto setupCollide = reinterpret_cast<CollisionFn>(addr::SetupCollision);
+    auto registerSub  = reinterpret_cast<RegisterFn>(addr::RegisterSubObj);
+
+    const uint8_t ghostType = 0x00;
+    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
+    table[ghostType] = reinterpret_cast<uintptr_t>(&GhostUpdate);
+    g_ghostType = ghostType;
+
+    static uint8_t source[0x1FC];
+    memcpy(source, reinterpret_cast<const void*>(enemy), sizeof(source));
+    source[off::Type] = ghostType;
+
+    uintptr_t block = 0;
+    __try {
+        block = clone(reinterpret_cast<uintptr_t>(source));
+        if (!block) { Log("[F9] Clone returned null.\n"); return; }
+
+        // Mirror the game's own post-clone setup (from 0x0048B7C9).
+        setupCollide(block + 0x160, 0, 0x012C0190, 0, block + off::X);
+        uintptr_t parts = Read<uint32_t>(block + 0x108);
+        auto w8  = [](uintptr_t a, uint8_t v)  { *reinterpret_cast<volatile uint8_t*>(a)  = v; };
+        auto w16 = [](uintptr_t a, uint16_t v) { *reinterpret_cast<volatile uint16_t*>(a) = v; };
+        auto w32 = [](uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = v; };
+        w16(block + 0x134, 100);
+        w32(block + 0x13C, static_cast<uint32_t>(parts + 0x40));
+        w16(block + 0x136, 0xFF9C);
+        w8 (block + 0x138, 0x50);
+        w8 (block + 0x139, 0xA0);
+        w16(block + 0x13A, 100);
+        w32(block + 0x140, 0);
+        uintptr_t sub = block + 0x80;
+        w32(sub + 0x04, static_cast<uint32_t>(block));
+        w16(block + 0x9C, 0x1E);
+        w16(sub + 0x1A, 0x1E);
+        w16(sub + 0x1E, 100);
+        w16(sub + 0x24, 0);
+        w16(sub + 0x28, 0);
+        w16(sub + 0x26, 0);
+        w8 (sub + 0x01, 0);
+        w8 (sub + 0x02, 2);
+        registerSub(sub, 0);
+    } __except (RecordException(GetExceptionInformation())) {
+        Log("[F9] CRASH during spawn: exception 0x%08X at 0x%08X\n",
+            g_exCode, static_cast<unsigned>(g_exAddr));
+        return;
+    }
+
+    g_ghostBlock = block;
+    InterlockedExchange(&g_watchCrashes, 1);
+    Log("[F9] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
+        GetCurrentThreadId(), static_cast<unsigned>(block), static_cast<unsigned>(enemy));
+}
+
+static void __cdecl SpawnWrapper(uintptr_t block) {
+    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
+    // Unwrap first, so this runs exactly once.
+    table[g_wrappedType] = g_wrappedOriginal;
+    if (InterlockedExchange(&g_spawnPending, 0)) DoSpawnOnGameThread(block);
+    reinterpret_cast<UpdateFn>(g_wrappedOriginal)(block);
+}
+
+static void RequestSpawn() {
+    if (g_ghostBlock) {
+        // Is the old ghost still in the character list?
+        bool present = false;
+        uintptr_t endNow = Read<uint32_t>(addr::CharListEnd);
+        for (uintptr_t a = addr::CharList; a < endNow && a < addr::CharList + kMaxSlots * 4; a += 4)
+            if (Read<uint32_t>(a) == g_ghostBlock) { present = true; break; }
+        if (present) { Log("[F9] Ghost already exists in this room.\n"); return; }
+        g_ghostBlock = 0; // room changed, the old ghost is gone
+    }
+    if (g_spawnPending) { Log("[F9] Spawn already pending, waiting for the game.\n"); return; }
+
+    uintptr_t end   = Read<uint32_t>(addr::CharListEnd);
+    uintptr_t first = addr::CharList + kFirstEnemySlot * 4;
+    int count = (end >= first) ? static_cast<int>((end - first) / 4) : 0;
+    if (count <= 0) { Log("[F9] No enemy in this room. Go to a room with a zombie.\n"); return; }
+    if (count >= kMaxSlots - kFirstEnemySlot - 1) { Log("[F9] Character list full.\n"); return; }
+    if (count > 32) count = 32;
+
+    // Find an enemy the game is actively updating: alive and moving.
+    // Dormant enemies (e.g. zombies lying on the floor) never run their
+    // update function, so a trigger placed on them never fires.
+    uintptr_t blocks[32] = {};
+    Character before[32] = {};
+    for (int i = 0; i < count; ++i) {
+        blocks[i] = Read<uint32_t>(first + i * 4);
+        if (blocks[i]) ReadCharacter(blocks[i], before[i]);
+    }
+    Sleep(300);
+    int pick = -1;
+    for (int i = 0; i < count && pick < 0; ++i) {
+        Character now{};
+        if (!blocks[i] || !ReadCharacter(blocks[i], now)) continue;
+        bool moved = now.x != before[i].x || now.z != before[i].z;
+        if (now.health > 0 && moved) pick = i;
+    }
+    if (pick < 0) {
+        Log("[F9] No moving enemy found. Get a zombie to walk toward you, then press F9.\n");
+        return;
+    }
+
+    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
+    if (table[0] && table[0] != reinterpret_cast<uintptr_t>(&GhostUpdate)) {
+        Log("[F9] Type 0x00 already has an update function. Not spawning.\n");
+        return;
+    }
+    uintptr_t enemy = blocks[pick];
+    g_wrappedType = Read<uint8_t>(enemy + off::Type);
+    g_wrappedOriginal = table[g_wrappedType];
+    if (!g_wrappedOriginal || g_wrappedOriginal == reinterpret_cast<uintptr_t>(&SpawnWrapper)) {
+        Log("[F9] Unexpected update function for type 0x%02X. Not spawning.\n", g_wrappedType);
+        return;
+    }
+
+    InterlockedExchange(&g_spawnPending, 1);
+    table[g_wrappedType] = reinterpret_cast<uintptr_t>(&SpawnWrapper);
+    Log("[F9] Spawn requested: slot %d (type 0x%02X, HP %d) is moving. Wrapped its update (0x%08X).\n",
+        kFirstEnemySlot + pick, g_wrappedType, Read<int16_t>(enemy + off::Health),
+        static_cast<unsigned>(g_wrappedOriginal));
+}
+
 static DWORD WINAPI MainThread(LPVOID module) {
+    OpenLog(static_cast<HMODULE>(module));
+    g_vehHandle = AddVectoredExceptionHandler(1, CrashReporter);
     AllocConsole();
     FILE* f = nullptr;
     freopen_s(&f, "CONOUT$", "w", stdout);
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
-    printf("re3coop loaded. Printing game state every second. Press END to unload.\n");
-    printf("Do NOT close this window with the X - that closes the game too.\n");
+    Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
+    Log("Do NOT close this window with the X - that closes the game too.\n");
+    Log("F9 = experiment: spawn ghost by cloning the first enemy (milestone 3).\n");
 
     // Check the END key every 50 ms; print the state once per second.
     int tick = 0;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
+        static bool f9WasDown = false;
+        bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f9Down && !f9WasDown) RequestSpawn();
+        f9WasDown = f9Down;
         if (tick % 20 == 0) PrintState();
         ++tick;
         Sleep(50);
     }
 
-    printf("Unloading...\n");
+    Log("Unloading...\n");
+    if (g_vehHandle) RemoveVectoredExceptionHandler(g_vehHandle);
+    if (InterlockedExchange(&g_spawnPending, 0) && g_wrappedOriginal) {
+        reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_wrappedType] = g_wrappedOriginal;
+        Log("Removed pending spawn wrapper.\n");
+    }
+    if (g_ghostType >= 0) {
+        // Leave a room with the ghost before unloading: until the room is
+        // reloaded, the ghost still exists and would have no update function.
+        // Never set this to 0: if the ghost is still in the room, the game
+        // calls this entry next frame. Point it at a 'ret' in the game instead.
+        reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_ghostType] = addr::GameRet;
+        Log("Ghost update replaced with a no-op (ghost freezes until the room changes).\n");
+        Sleep(200); // let any in-progress call to our code finish before unloading
+    }
+    if (g_log) fclose(g_log);
     if (f) fclose(f);
     FreeConsole();
     FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);

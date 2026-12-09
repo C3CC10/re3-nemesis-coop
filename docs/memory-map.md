@@ -78,14 +78,36 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 - Slot 2 sometimes points outside that pool (`0x0065532C`, `0x006553F8`). Its role isn't confirmed yet.
 - Enemy block addresses change from room to room. Always find enemies through the list, never by fixed address.
 
+### Room load behavior (from `0x004684D0`)
+
+- Clears a 0x1FC-byte **placeholder block** at `0x00A5CE70`, then points list slots 1–41 at it. Empty slots always point here.
+- Resets the end marker `0x00A5CE6C` to `0x00A5CDCC` (no enemies).
+- Jill's type byte (`0x00A5CC3E`, block + 0x4A): types ≥ 8 reset health to 200 and stash the other character's health at `0x00A61FCC`. This is the Jill ↔ Carlos swap.
+
+### Spawning a character (verified 2026-12-09)
+
+- `TypeUpdateTable` at `0x00A5E508`: one 4-byte function pointer per type byte, called as cdecl `void fn(block*)`. Type 0x00 (Jill's) has no entry.
+- Working recipe: from inside an enemy's update (game thread), clone a live enemy with `0x00458080`, set the copy's type to 0x00, put our own function in `TypeUpdateTable[0x00]`, then run the same post-clone setup the game does at `0x0048B7C9` (collision `0x00456DB0`, sub-object `0x0045C340`).
+- Calling the clone from another thread, or cloning Jill's block, crashes in the renderer (`0x0041FA00`).
+- Dormant enemies (e.g. zombies lying on the floor) don't run their update. Hook a moving one.
+- Never set a live type's table entry to 0. To disable, point it at a `ret` in game code (`0x004637A5`).
+
+### Other globals
+
+| Address | What |
+| --- | --- |
+| `0x00A5C8A0` | Room heap pointer. New character blocks and their model data are allocated here. |
+| `0x00A5C910` | Per-type update function table (4-byte function pointers, indexed by type byte). |
+| `0x00A5CBEF` | Character counter, incremented by the clone function. |
+
 ## Functions
 
 | Function | Address | What it does |
 | --- | --- | --- |
 | Main game loop | | |
 | Room load | `0x004684D0` | Builds `R???.rdt` from stage and room, using the hex table at `0x0051BD24`. |
-| Spawn character | | |
-| Enemy AI update | | |
+| Clone character | `0x00458080` | cdecl `block* Clone(block* source)`. Adds a copy of `source` to the next list slot, allocates from the room heap (`0x00A5C8A0`), copies 0x1FC bytes, sets up model data. Used by self-duplicating enemies. |
+| Character update loop | `0x0042B908` | Each frame, walks list slots 1+ and calls `TypeUpdateTable[type](block)` for every character whose flags (block + 0) have bit 0 set and block + 0x47 bit 7 clear. |
 | Damage applied | | |
 | Item pickup | | |
 | Door transition | | |
