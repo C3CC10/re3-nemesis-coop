@@ -8,7 +8,7 @@ Online two-player co-op mod for **Resident Evil 3: Nemesis (1999), GOG PC versio
   - SHA-256 `f6ab367f757e6ee76695bc0d3e26957fb4e0a72a6e29f69cb3bc90efd35123ec`, 32-bit, image base `0x400000`, **no ASLR** → every address in `.data` is fixed.
   - Windowed mode: `dxcfg.ini` `display=1280x960@60` (+ `bio3.ini` `Mode=Windowed` with a `[Windowed]` section). F12 is the GOG overlay screenshot key, don't bind it.
 - Repo: `C:\dev\re3-nemesis-coop`
-- Compiler: MSVC Build Tools (VS 2026). The DLL **must be 32-bit**: build from the **x86 Native Tools Command Prompt** with `src\build.bat` → `build\re3coop.dll`.
+- Compiler: MSVC Build Tools (VS 2026). The DLL **must be 32-bit**. `src\build.bat` works from any prompt: it finds Visual Studio with vswhere and loads the x86 environment itself → `build\re3coop.dll`. Prints `BUILD OK` or `BUILD FAILED`. The game must be closed first, or the DLL file is locked.
 - Cheat Engine 7.5 built from official source with Lazarus 2.2.2 (Release 64-Bit), at `C:\dev\cheat-engine\cheat-engine-7.5\Cheat Engine\bin\cheatengine-x86_64.exe`. Defender exclusion on `C:\dev\cheat-engine`. Table: `tools\Resident Evil 3.CT`.
 - Git: identity `C3CC10` / `244040704+C3CC10@users.noreply.github.com`. The PC also has a school GitHub login (`fci2206`) cached; the remote URL includes `C3CC10@` so pushes use the right account.
 
