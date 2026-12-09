@@ -52,6 +52,9 @@ namespace addr {
     // Setup the game runs right after every clone (see 0x0048B7C4):
     constexpr uintptr_t SetupCollision  = 0x00456DB0; // cdecl (blk+0x160, 0, size, 0, blk+0x34)
     constexpr uintptr_t RegisterSubObj  = 0x0045C340; // cdecl (blk+0x80, 0)
+    // Installs a model's weld data on a character: per welded part +0xA2 |= 0x10
+    // and +0xA8 = its weld entry; block +0x11C = joint table. cdecl (block, blob).
+    constexpr uintptr_t WeldSetup       = 0x00433A60;
     // A single 'ret' (0xC3) inside the game's code. Used as a do-nothing
     // update function on unload, so a leftover ghost just freezes in place.
     constexpr uintptr_t GameRet         = 0x004637A5;
@@ -124,7 +127,7 @@ static void PrintState() {
     }
 }
 
-// ---- Crash reporter: logs access violations on ANY thread after F9 -------
+// ---- Crash reporter: logs access violations on ANY thread after a spawn ---
 static volatile LONG g_watchCrashes = 0;
 static PVOID g_vehHandle = nullptr;
 
@@ -154,53 +157,21 @@ static volatile uintptr_t g_ghostBlock = 0;
 static volatile LONG g_ghostCalls = 0;
 static int g_ghostType = -1; // table entry we installed, restored on unload
 
-// Copies Jill's current pose into the ghost's own body parts, every frame.
-// Parts are 0xBC bytes; pointers inside them that point into Jill's part
-// table or Jill's block are rewritten to the ghost's, so the ghost's parts
-// stay self-contained (sharing parts made the game apply the pose twice).
+// Copies Jill's current pose into the ghost every frame: her facing angles and
+// each body part's rotation. Only plain numbers are copied, never pointers, so
+// the ghost's parts stay its own (sharing parts made the game apply the pose twice).
 static volatile LONG g_mirrorPose = 0;
-static volatile bool g_borrowingPartsFlag = false;
 
-// Mirror modes (F12 cycles). A part is 0xBC bytes:
+// Body part layout (0xBC bytes each, details in docs/memory-map.md):
 //   +0x14 local matrix: rotation (9 shorts) at +0x14..+0x25, translation at +0x28..+0x33
 //   +0x40 combined matrix (parent x local), used as the parent of child parts
-//   +0x74..+0x7F rotation angles (shorts)
-static volatile LONG g_mirrorMode = 1;
-static uint8_t g_ghostPartsSnapshot[32 * 0xBC];
-static unsigned g_ghostPartsSnapshotCount = 0;
-static volatile LONG g_restoreParts = 0; // set on mode change, done in GhostUpdate
-static const char* kMirrorModeNames[] = {
-    "0: rotation only (+0x14..+0x27)",
-    "1: rotation + +0x88..+0x93",
-    "2: rotation + +0x94..+0x9F",
-    "3: rotation + +0xA0..+0xAB",
-    "4: rotation + +0xAC..+0xBB",
-    "5: rotation + +0x88..+0xBB (connected but stretched)",
-};
-constexpr int kMirrorModes = 6;
-
-static void CopyPartRange(uintptr_t jp, uintptr_t jEnd, uintptr_t jb,
-                          uintptr_t gp, uintptr_t gEnd, uintptr_t ghost,
-                          unsigned i, unsigned from, unsigned to) {
-    for (unsigned k = from; k < to; k += 4) {
-        uint32_t v = Read<uint32_t>(jp + i * 0xBC + k);
-        if (v >= jp && v < jEnd) {
-            uint32_t r = static_cast<uint32_t>(v - jp + gp);
-            if (r >= gEnd) continue;
-            v = r;
-        } else if (v >= jb && v < jb + 0x1FC) {
-            v = static_cast<uint32_t>(v - jb + ghost);
-        }
-        *reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k) = v;
-    }
-}
+//   +0xA2 flags (u16), bit 0x10 = has weld data; +0xA4 parent part ptr; +0xA8 weld entry ptr
+// Welds draw the vertices at a part's edge with the neighboring part's matrix,
+// so the seams (neck, joints) stay closed. They're installed once per model by
+// the game's WeldSetup, see SetupGhostWelds below.
 
 static void MirrorJillPose(uintptr_t ghost) {
     __try {
-        if (InterlockedExchange(&g_restoreParts, 0) && g_ghostPartsSnapshotCount) {
-            uintptr_t gp0 = Read<uint32_t>(ghost + 0x108);
-            memcpy(reinterpret_cast<void*>(gp0), g_ghostPartsSnapshot, g_ghostPartsSnapshotCount * 0xBC);
-        }
         uintptr_t jb = addr::Player;
         // Facing: rotation angles X/Y/Z at block +0x6C/+0x6E/+0x70 (4096 = one
         // turn). The game rebuilds the root matrix (+0x20) from these each frame.
@@ -213,17 +184,10 @@ static void MirrorJillPose(uintptr_t ghost) {
         unsigned  gc = Read<uint8_t>(ghost + 0x08);
         if (!jp || !gp || jc > 32 || gc > 32) return;
         unsigned n = jc < gc ? jc : gc;
-        uintptr_t jEnd = jp + jc * 0xBC, gEnd = gp + gc * 0xBC;
-        int mode = g_mirrorMode;
         for (unsigned i = 0; i < n; ++i) {
-            CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28); // rotation, always
-            switch (mode) {
-            case 1: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x88, 0x94); break;
-            case 2: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x94, 0xA0); break;
-            case 3: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0xA0, 0xAC); break;
-            case 4: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0xAC, 0xBC); break;
-            case 5: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x88, 0xBC); break;
-            }
+            // Rotation part of the local matrix, +0x14..+0x27.
+            for (unsigned k = 0x14; k < 0x28; k += 4)
+                *reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k) = Read<uint32_t>(jp + i * 0xBC + k);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool logged = false;
@@ -237,7 +201,7 @@ static void DumpParts(const char* label, uintptr_t block); // defined below
 // F7: compare Jill and the ghost right now (parts + first 0x100 bytes of the blocks).
 static void DumpCompare() {
     if (!g_ghostBlock) { Log("[F7] No ghost.\n"); return; }
-    Log("[F7] ---- compare, mirror mode %s ----\n", kMirrorModeNames[g_mirrorMode]);
+    Log("[F7] ---- compare Jill and the ghost ----\n");
     DumpParts("jill ", addr::Player);
     DumpParts("ghost", g_ghostBlock);
     __try {
@@ -265,11 +229,41 @@ static void DumpCompare() {
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[F7] block read failed\n"); }
 }
 
-static void CycleMirrorMode() {
-    LONG m = (g_mirrorMode + 1) % kMirrorModes;
-    InterlockedExchange(&g_restoreParts, 1); // undo the previous mode's writes first
-    InterlockedExchange(&g_mirrorMode, m);
-    Log("[F6] Mirror mode %s\n", kMirrorModeNames[m]);
+// Gives the ghost Jill's welds the same way the game sets them up for Jill:
+// WeldSetup(block, blob) with her model's weld blob. Without this the ghost
+// has no welds (floating head, loose legs), and its block +0x11C is junk left
+// in the zombie clone (copying only the per-part welds stretched the body).
+// The blob address isn't stored anywhere, but WeldSetup leaves two traces in
+// Jill's block that pin it down: her first welded part's +0xA8 is blob + 8,
+// and her block +0x11C is blob + (u16)blob[4]. Both are checked before calling.
+static void SetupGhostWelds(uintptr_t ghost) {
+    using WeldSetupFn = void(__cdecl*)(uintptr_t block, uintptr_t blob);
+    uintptr_t jp = Read<uint32_t>(addr::Player + 0x108);
+    unsigned  jc = Read<uint8_t>(addr::Player + 0x08);
+    unsigned  gc = Read<uint8_t>(ghost + 0x08);
+    if (!jp || jc > 32) { Log("[weld] Jill's parts look wrong. Skipping welds.\n"); return; }
+    unsigned first = jc;
+    for (unsigned i = 0; i < jc; ++i)
+        if (Read<uint16_t>(jp + i * 0xBC + 0xA2) & 0x10) { first = i; break; }
+    if (first == jc) { Log("[weld] Jill has no welded parts. Skipping welds.\n"); return; }
+
+    uintptr_t blob  = Read<uint32_t>(jp + first * 0xBC + 0xA8) - 8;
+    uint32_t  mask  = Read<uint32_t>(blob);
+    uintptr_t table = blob + (Read<uint32_t>(blob + 4) & 0xFFFF);
+    uintptr_t jillTable = Read<uint32_t>(addr::Player + 0x11C);
+    bool firstBitOk = ((mask >> first) & 1) && (mask & ((1u << first) - 1)) == 0;
+    bool fitsGhost  = gc >= 32 || (mask >> gc) == 0;
+    if (!firstBitOk || table != jillTable || !fitsGhost) {
+        Log("[weld] Jill's weld blob doesn't check out (blob 0x%08X, mask 0x%08X, table 0x%08X, "
+            "Jill's 0x%08X, ghost parts %u). Skipping welds; the ghost will look unwelded.\n",
+            static_cast<unsigned>(blob), mask, static_cast<unsigned>(table),
+            static_cast<unsigned>(jillTable), gc);
+        return;
+    }
+    reinterpret_cast<WeldSetupFn>(addr::WeldSetup)(ghost, blob);
+    Log("[weld] WeldSetup(ghost 0x%08X, blob 0x%08X): welded parts mask 0x%08X, joint table 0x%08X\n",
+        static_cast<unsigned>(ghost), static_cast<unsigned>(blob), mask,
+        Read<uint32_t>(ghost + 0x11C));
 }
 
 static void __cdecl GhostUpdate(uintptr_t block) {
@@ -283,12 +277,10 @@ static void __cdecl GhostUpdate(uintptr_t block) {
     *pos(block, off::X) = *pos(addr::Player, off::X) + 1500;
     *pos(block, off::Y) = *pos(addr::Player, off::Y);
     *pos(block, off::Z) = *pos(addr::Player, off::Z);
-    if (g_mirrorPose && !g_borrowingPartsFlag) MirrorJillPose(block);
+    if (g_mirrorPose) MirrorJillPose(block);
 }
 
-// EXPERIMENT (milestone 3): clone Jill's block to spawn a second Jill.
-// Runs on our own thread for now. On an exception, logs where it happened
-// and rolls back the list so the game doesn't trip over a half-built clone.
+// Exception details for the __except blocks around game calls during a spawn.
 static DWORD g_exCode = 0;
 static uintptr_t g_exAddr = 0;
 
@@ -298,12 +290,13 @@ static int RecordException(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// The spawn runs on the GAME thread: F9 wraps the first enemy's update
+// The spawn runs on the GAME thread: F10 wraps a moving enemy's update
 // function; on the next frame the wrapper spawns the ghost (the same place
 // self-duplicating enemies clone themselves), then unwraps itself.
+// TODO (co-op): needs a moving enemy in the room, both for the game-thread
+// hook and as the clone template. Remove that dependency for milestone 4.
 using UpdateFn = void(__cdecl*)(uintptr_t block);
 static volatile LONG g_spawnPending = 0;
-static volatile LONG g_spawnJillModel = 0; // F10: give the ghost Jill's mesh + skeleton
 static uint8_t   g_wrappedType = 0;
 static uintptr_t g_wrappedOriginal = 0;
 
@@ -323,35 +316,46 @@ static void DumpParts(const char* label, uintptr_t block) {
                 label, i, Read<uint32_t>(p + 0x08),
                 Read<int32_t>(p + 0x28), Read<int32_t>(p + 0x2C), Read<int32_t>(p + 0x30),
                 Read<uint32_t>(p + 0x6C), Read<uint32_t>(p + 0xA4));
+            // Weld data: +0xA2 flags (bit 0x10 = has weld), +0xA8 -> 8-byte entry;
+            // stream = entry + (u16)entry[0]. The stream starts with a part index,
+            // so this shows which parts each part's welds reference.
+            uint16_t a0 = Read<uint16_t>(p + 0xA0), a2 = Read<uint16_t>(p + 0xA2);
+            uint32_t a8 = Read<uint32_t>(p + 0xA8);
+            if (!(a2 & 0x10) || !a8) {
+                Log("[weld]  %s #%2u a0 %04X a2 %04X a8 0x%08X\n", label, i, a0, a2, a8);
+                continue;
+            }
+            __try {
+                uint32_t e0 = Read<uint32_t>(a8), e1 = Read<uint32_t>(a8 + 4);
+                uintptr_t s = a8 + (e0 & 0xFFFF);
+                char hex[24 * 3 + 1];
+                for (unsigned b = 0; b < 24; ++b)
+                    snprintf(hex + b * 3, 4, "%02X ", Read<uint8_t>(s + b));
+                Log("[weld]  %s #%2u a0 %04X a2 %04X a8 0x%08X entry %08X %08X stream: %s\n",
+                    label, i, a0, a2, a8, e0, e1, hex);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[weld]  %s #%2u a0 %04X a2 %04X a8 0x%08X (entry unreadable)\n", label, i, a0, a2, a8);
+            }
+        }
+        // Weld joint table at block +0x11C: 3 shorts per part index (read by 0x00433CD0).
+        uint32_t jt = Read<uint32_t>(block + 0x11C);
+        Log("[joint] %s block+0x11C = 0x%08X\n", label, jt);
+        if (jt) {
+            __try {
+                for (unsigned i = 0; i < 23; i += 4) {
+                    char line[160]; int len = 0;
+                    for (unsigned j = i; j < i + 4 && j < 23; ++j)
+                        len += snprintf(line + len, sizeof(line) - len, " #%2u (%6d,%6d,%6d)", j,
+                                        Read<int16_t>(jt + j * 6), Read<int16_t>(jt + j * 6 + 2),
+                                        Read<int16_t>(jt + j * 6 + 4));
+                    Log("[joint] %s%s\n", label, line);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[joint] %s table unreadable\n", label);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("[parts] %s: unreadable\n", label);
-    }
-}
-
-// F11: let the ghost borrow the real Jill's body parts (toggle).
-static uint32_t g_ghostOwnParts = 0;
-static bool g_borrowingParts = false;
-
-static void ToggleBorrowParts() {
-    if (!g_ghostBlock) { Log("[F11] No ghost yet. Spawn one with F10 first.\n"); return; }
-    auto parts = reinterpret_cast<volatile uint32_t*>(g_ghostBlock + 0x108);
-    auto count = reinterpret_cast<volatile uint8_t*>(g_ghostBlock + 0x08);
-    static uint8_t ownCount = 0;
-    if (!g_borrowingParts) {
-        g_ghostOwnParts = *parts;
-        ownCount = *count;
-        *count = Read<uint8_t>(addr::Player + 0x08);
-        *parts = Read<uint32_t>(addr::Player + 0x108);
-        g_borrowingParts = true;
-        g_borrowingPartsFlag = true;
-        Log("[F11] Ghost now uses Jill's parts (0x%08X, %u parts).\n", *parts, *count);
-    } else {
-        *parts = g_ghostOwnParts;
-        *count = ownCount;
-        g_borrowingParts = false;
-        g_borrowingPartsFlag = false;
-        Log("[F11] Ghost back to its own parts (0x%08X).\n", *parts);
     }
 }
 
@@ -372,26 +376,24 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     memcpy(source, reinterpret_cast<const void*>(enemy), sizeof(source));
     source[off::Type] = ghostType;
 
-    if (g_spawnJillModel) {
-        // The clone builds the body parts from the mesh at +0x14 (part count
-        // in the byte before it) and the skeleton header at +0x10C. Jill keeps
-        // her skeleton header at +0xE8 instead.
-        uint32_t jillMesh = Read<uint32_t>(addr::Player + 0x14);
-        uint32_t jillSkel = Read<uint32_t>(addr::Player + 0xE8);
-        uint32_t zMesh = *reinterpret_cast<uint32_t*>(source + 0x14);
-        Log("[F10] Zombie mesh 0x%08X (%u parts), skeleton 0x%08X\n",
-            zMesh, Read<uint8_t>(zMesh - 4), *reinterpret_cast<uint32_t*>(source + 0x10C));
-        Log("[F10] Jill   mesh 0x%08X (%u parts), skeleton 0x%08X\n",
-            jillMesh, Read<uint8_t>(jillMesh - 4), jillSkel);
-        if (!jillMesh || !jillSkel) { Log("[F10] Jill's model pointers are null. Aborting.\n"); return; }
-        *reinterpret_cast<uint32_t*>(source + 0x14)  = jillMesh;
-        *reinterpret_cast<uint32_t*>(source + 0x10C) = jillSkel;
-    }
+    // Give the template Jill's model. The clone builds the body parts from the
+    // mesh at +0x14 (part count in the byte before it) and the skeleton header
+    // at +0x10C. Jill keeps her skeleton header at +0xE8 instead.
+    uint32_t jillMesh = Read<uint32_t>(addr::Player + 0x14);
+    uint32_t jillSkel = Read<uint32_t>(addr::Player + 0xE8);
+    uint32_t zMesh = *reinterpret_cast<uint32_t*>(source + 0x14);
+    Log("[spawn] Template mesh 0x%08X (%u parts), skeleton 0x%08X\n",
+        zMesh, Read<uint8_t>(zMesh - 4), *reinterpret_cast<uint32_t*>(source + 0x10C));
+    Log("[spawn] Jill's    mesh 0x%08X (%u parts), skeleton 0x%08X\n",
+        jillMesh, Read<uint8_t>(jillMesh - 4), jillSkel);
+    if (!jillMesh || !jillSkel) { Log("[spawn] Jill's model pointers are null. Aborting.\n"); return; }
+    *reinterpret_cast<uint32_t*>(source + 0x14)  = jillMesh;
+    *reinterpret_cast<uint32_t*>(source + 0x10C) = jillSkel;
 
     uintptr_t block = 0;
     __try {
         block = clone(reinterpret_cast<uintptr_t>(source));
-        if (!block) { Log("[F9] Clone returned null.\n"); return; }
+        if (!block) { Log("[spawn] Clone returned null.\n"); return; }
 
         // Mirror the game's own post-clone setup (from 0x0048B7C9).
         setupCollide(block + 0x160, 0, 0x012C0190, 0, block + off::X);
@@ -418,27 +420,23 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
         w8 (sub + 0x02, 2);
         registerSub(sub, 0);
     } __except (RecordException(GetExceptionInformation())) {
-        Log("[F9] CRASH during spawn: exception 0x%08X at 0x%08X\n",
+        Log("[spawn] CRASH during spawn: exception 0x%08X at 0x%08X\n",
             g_exCode, static_cast<unsigned>(g_exAddr));
         return;
     }
 
     g_ghostBlock = block;
-    g_borrowingParts = false;
     InterlockedExchange(&g_watchCrashes, 1);
-    if (g_spawnJillModel) {
-        DumpParts("jill ", addr::Player);
-        DumpParts("ghost", block);
-        g_ghostPartsSnapshotCount = Read<uint8_t>(block + 0x08);
-        if (g_ghostPartsSnapshotCount > 32) g_ghostPartsSnapshotCount = 32;
-        memcpy(g_ghostPartsSnapshot, reinterpret_cast<const void*>(Read<uint32_t>(block + 0x108)),
-               g_ghostPartsSnapshotCount * 0xBC);
-        InterlockedExchange(&g_mirrorPose, 1);
-        Log("[mirror] Ghost now copies Jill's pose every frame. Mode %s (F6 to change, F7 to compare)\n",
-            kMirrorModeNames[g_mirrorMode]);
-    } else {
-        InterlockedExchange(&g_mirrorPose, 0);
+    // Still on the game thread, before the ghost is drawn for the first time.
+    __try { SetupGhostWelds(block); }
+    __except (RecordException(GetExceptionInformation())) {
+        Log("[weld] Exception 0x%08X at 0x%08X during weld setup; the ghost will look unwelded.\n",
+            g_exCode, static_cast<unsigned>(g_exAddr));
     }
+    DumpParts("jill ", addr::Player);
+    DumpParts("ghost", block);
+    InterlockedExchange(&g_mirrorPose, 1);
+    Log("[mirror] Ghost now copies Jill's facing and pose every frame (F7 to compare).\n");
     Log("[spawn] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
         GetCurrentThreadId(), static_cast<unsigned>(block), static_cast<unsigned>(enemy));
 }
@@ -451,23 +449,23 @@ static void __cdecl SpawnWrapper(uintptr_t block) {
     reinterpret_cast<UpdateFn>(g_wrappedOriginal)(block);
 }
 
-static void RequestSpawn(bool jillModel) {
+static void RequestSpawn() {
     if (g_ghostBlock) {
         // Is the old ghost still in the character list?
         bool present = false;
         uintptr_t endNow = Read<uint32_t>(addr::CharListEnd);
         for (uintptr_t a = addr::CharList; a < endNow && a < addr::CharList + kMaxSlots * 4; a += 4)
             if (Read<uint32_t>(a) == g_ghostBlock) { present = true; break; }
-        if (present) { Log("[F9] Ghost already exists in this room.\n"); return; }
+        if (present) { Log("[spawn] Ghost already exists in this room.\n"); return; }
         g_ghostBlock = 0; // room changed, the old ghost is gone
     }
-    if (g_spawnPending) { Log("[F9] Spawn already pending, waiting for the game.\n"); return; }
+    if (g_spawnPending) { Log("[spawn] Spawn already pending, waiting for the game.\n"); return; }
 
     uintptr_t end   = Read<uint32_t>(addr::CharListEnd);
     uintptr_t first = addr::CharList + kFirstEnemySlot * 4;
     int count = (end >= first) ? static_cast<int>((end - first) / 4) : 0;
-    if (count <= 0) { Log("[F9] No enemy in this room. Go to a room with a zombie.\n"); return; }
-    if (count >= kMaxSlots - kFirstEnemySlot - 1) { Log("[F9] Character list full.\n"); return; }
+    if (count <= 0) { Log("[spawn] No enemy in this room. Go to a room with a zombie.\n"); return; }
+    if (count >= kMaxSlots - kFirstEnemySlot - 1) { Log("[spawn] Character list full.\n"); return; }
     if (count > 32) count = 32;
 
     // Find an enemy the game is actively updating: alive and moving.
@@ -488,27 +486,26 @@ static void RequestSpawn(bool jillModel) {
         if (now.health > 0 && moved) pick = i;
     }
     if (pick < 0) {
-        Log("[F9] No moving enemy found. Get a zombie to walk toward you, then press F9.\n");
+        Log("[spawn] No moving enemy found. Get a zombie to walk toward you, then press F10.\n");
         return;
     }
 
     auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
     if (table[0] && table[0] != reinterpret_cast<uintptr_t>(&GhostUpdate)) {
-        Log("[F9] Type 0x00 already has an update function. Not spawning.\n");
+        Log("[spawn] Type 0x00 already has an update function. Not spawning.\n");
         return;
     }
     uintptr_t enemy = blocks[pick];
     g_wrappedType = Read<uint8_t>(enemy + off::Type);
     g_wrappedOriginal = table[g_wrappedType];
     if (!g_wrappedOriginal || g_wrappedOriginal == reinterpret_cast<uintptr_t>(&SpawnWrapper)) {
-        Log("[F9] Unexpected update function for type 0x%02X. Not spawning.\n", g_wrappedType);
+        Log("[spawn] Unexpected update function for type 0x%02X. Not spawning.\n", g_wrappedType);
         return;
     }
 
-    InterlockedExchange(&g_spawnJillModel, jillModel ? 1 : 0);
     InterlockedExchange(&g_spawnPending, 1);
     table[g_wrappedType] = reinterpret_cast<uintptr_t>(&SpawnWrapper);
-    Log("[F9] Spawn requested: slot %d (type 0x%02X, HP %d) is moving. Wrapped its update (0x%08X).\n",
+    Log("[spawn] Spawn requested: slot %d (type 0x%02X, HP %d) is moving. Wrapped its update (0x%08X).\n",
         kFirstEnemySlot + pick, g_wrappedType, Read<int16_t>(enemy + off::Health),
         static_cast<unsigned>(g_wrappedOriginal));
 }
@@ -550,27 +547,20 @@ static DWORD WINAPI MainThread(LPVOID module) {
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
-    Log("F9 = zombie ghost. F10 = ghost with Jill's model. F11 = ghost borrows Jill's body parts (toggle).\n");
+    Log("F10 = spawn the ghost Player 2 (needs a moving zombie in the room). "
+        "F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
 
     // Check the END key every 50 ms; print the state once per second.
     int tick = 0;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
-        static bool f9WasDown = false, f10WasDown = false;
-        bool f9Down  = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
+        static bool f10WasDown = false;
         bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-        if (f9Down  && !f9WasDown)  RequestSpawn(false);
-        if (f10Down && !f10WasDown) RequestSpawn(true);
-        f9WasDown = f9Down; f10WasDown = f10Down;
-        static bool f11WasDown = false;
-        bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-        if (f11Down && !f11WasDown) ToggleBorrowParts();
-        f11WasDown = f11Down;
-        static bool f6WasDown = false, f7WasDown = false;
-        bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        if (f10Down && !f10WasDown) RequestSpawn();
+        f10WasDown = f10Down;
+        static bool f7WasDown = false;
         bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
-        if (f6Down && !f6WasDown) CycleMirrorMode();
         if (f7Down && !f7WasDown) DumpCompare();
-        f6WasDown = f6Down; f7WasDown = f7Down;
+        f7WasDown = f7Down;
         static bool f8WasDown = false;
         bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         if (f8Down && !f8WasDown) RecordRegion(static_cast<HMODULE>(module));
@@ -587,10 +577,6 @@ static DWORD WINAPI MainThread(LPVOID module) {
         Log("Removed pending spawn wrapper.\n");
     }
     InterlockedExchange(&g_mirrorPose, 0);
-    if (g_borrowingParts && g_ghostBlock) {
-        *reinterpret_cast<volatile uint32_t*>(g_ghostBlock + 0x108) = g_ghostOwnParts;
-        g_borrowingParts = false;
-    }
     if (g_ghostType >= 0) {
         // Leave a room with the ghost before unloading: until the room is
         // reloaded, the ghost still exists and would have no update function.

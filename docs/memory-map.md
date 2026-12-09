@@ -92,6 +92,42 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 - Dormant enemies (e.g. zombies lying on the floor) don't run their update. Hook a moving one.
 - Never set a live type's table entry to 0. To disable, point it at a `ret` in game code (`0x004637A5`).
 
+### Ghost part mirror test (2026-12-09)
+
+Ghost with Jill's model (F10), copying each part's rotation (+0x14..+0x27) from Jill every frame plus one slice of +0x88..+0xBB (pointers into Jill's parts/block are rebased onto the ghost's). Result from the clip, lined up with the log:
+
+| Mode | Extra bytes copied | Head | Loose parts on floor | Stretched |
+| --- | --- | --- | --- | --- |
+| 0 | none | floats above body | yes | no |
+| 1 | +0x88..+0x93 | floats | yes | no |
+| 2 | +0x94..+0x9F | floats | yes | no |
+| 3 | **+0xA0..+0xAB** | attached | no | **yes** |
+| 4 | +0xAC..+0xBB | floats | yes | no |
+| 5 | +0x88..+0xBB | attached | no | yes (same look as mode 3) |
+
+- Everything (both the fix and the stretch) is in +0xA0..+0xAB. The other three slices change nothing visible.
+- ~~Parent pointer (+0xA4) explains it.~~ Wrong: Jill's own parts #15–#20 also have parent 0 and link `0x0051C378`, and her parents for #0–#20 match the ghost's after rebasing. So +0xA4 probably isn't what differs. The weld data below is the better candidate.
+
+### Part weld data, +0xA2 / +0xA8 (found 2026-12-09 from a crash)
+
+Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0x1E9E00C8` at `0x0041C704`, on the game thread.
+
+- `0x00433A60` (model setup, called from `0x00447E28`, `0x0045FAF2`, `0x0046B0B1`): takes a blob `[u32 part bitmask][u16 offset][u16 count]…`. For every part whose bit is set it does `part+0xA2 |= 0x10` and `part+0xA8 = pointer to that part's 8-byte entry` in the blob, and stores `blob + offset` at block +0x11C. So **+0xA2 is a flags byte (bit 0x10 = has weld data)** and **+0xA8 points to the weld entry**. The two only make sense together.
+- `0x00435C60` (per-part draw, stack frame 0x2B4) calls `0x00433AC0(..., part)`, which follows `[part+0xA8]` to a byte stream and calls `0x00433CD0`. That function walks the stream: a part index (transform with that part's combined matrix +0x40), then triples of vertex indices. It writes each vertex's screen XY into a stack buffer at `esp+0x10C` (4 bytes per vertex) and Z into `esp+0x2C` (2 bytes per vertex), **indexed by vertex index with no bounds check**.
+- Screen XY comes from `0x00507640` → renderer object `[0x005349C8]`, vtable +0x160 = `0x0041C6D0`, which copies three packed XY pairs from renderer +0xB0..+0xBA. That looks like an emulated PS1 GTE (SXY0–2).
+- What went wrong: the ghost got Jill's flag byte (bit 0x10) but kept its own +0xA8, so the game read a wrong weld stream. Vertex index 254 → `esp+0x10C + 254*4`, past the 0x2B4-byte frame and off the top of the thread's stack → access violation. Never copy +0xA2 without +0xA8.
+- **Test 2026-12-09 (12:56 clip):** copying only +0xA4 (parent) changes nothing. Copying only the weld pair (+0xA2 bit 0x10 and +0xA8) attaches everything but stretches, and looks the same as copying the whole +0xA0..+0xAB slice. So **welds do both the attaching and the stretching.**
+- Log at F10: Jill has weld data on parts 0, 1, 2, 5, 8, 10, 13 (`a2 001B`). The ghost has no 0x10 bits, and its +0xA0/+0xA8 are leftover garbage (e.g. `0x004D4D4D`, `0x80008000`). Its other +0xA2 bits (`000B` / `0000`) match Jill's part for part.
+- `0x00433A60` is `void __cdecl WeldSetup(block*, blob*)`. The game calls it when it loads a character model. The ghost's model swap (F10) never calls it with Jill's blob.
+- **Block +0x11C = weld joint table** (set by WeldSetup to `blob + (u16)blob[4]`). In `0x00433CD0`, every weld segment's translation is read as 3 shorts from `[block+0x11C] + partIndex*6`.
+- **Verified 2026-12-09 (13:04 clip): this was the stretch.** The ghost's +0x11C was junk left in the zombie clone (`0x10A60C85`, unaligned, pointing at zeros), so every weld joint sat at (0,0,0). Copying Jill's weld pair **and** her +0x11C (`0x007189C4`) gives a whole, unstretched Jill that mirrors her pose. Nothing lies on the floor any more.
+- Jill's weld blob is `0x00718984` (2026-12-09): mask at +0 (parts 0, 1, 2, 5, 8, 10, 13), u16 offset 0x40 at +4, seven 8-byte entries from +8 (`0x0071898C`…`0x007189BC`), joint table at +0x40 = `0x007189C4`. The DLL finds it as (her first welded part's +0xA8) − 8, checks it against her +0x11C, then calls WeldSetup(ghost, blob) at spawn.
+- Verified 2026-12-09 13:11: calling WeldSetup(ghost, blob) once at spawn gives the ghost the same welded parts as Jill (mask 0x2527 = parts 0, 1, 2, 5, 8, 10, 13) and her joint table, and they are still set later (F7). The ghost looks whole without copying anything but rotations each frame.
+- Still in the ghost's parts: many fields Jill has as 0 or small values (e.g. +0x38/+0x3C, +0x60/+0x64, +0x78..+0x9C, +0xAC..+0xB8) hold junk left over from the zombie clone's memory. No visible effect yet; a suspect if something else looks wrong later.
+- Jill's joint table holds 15 entries (#0–#14). Each is a part's pivot in model space, negated: the running sum of the part offsets (+0x28) up the parent chain, e.g. #3 = #2 − part 3's offset = (45, 127, 376). After #14 the bytes are the start of part 0's weld stream, so the welds only use parts 0–14.
+- The ghost also still has the zombie's skeleton pointer at block +0xE8 (`0x00675E7C`); Jill keeps hers there. Another leftover from the zombie clone.
+- Guess, not verified: welding is what glues neighboring parts' vertices together (the neck, the joints), which would explain why copying the whole slice attached the head and loose parts. If Jill's weld streams reference parts #21/#22, which only she has (spare hand, gun), the ghost would read memory past its 21-part array as a matrix. That would explain the stretch.
+
 ### Other globals
 
 | Address | What |

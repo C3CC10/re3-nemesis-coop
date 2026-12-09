@@ -22,8 +22,8 @@ Online two-player co-op mod for **Resident Evil 3: Nemesis (1999), GOG PC versio
 
 ## Branches
 
-- `main` = last version that works. `ghost-jill-model` = current experiment.
-- Merge `ghost-jill-model` into `main` once the ghost looks like a whole Jill, mirrors her, and unloading doesn't crash. Tell the owner when it's time.
+- `main` = last version that works. Experiments go on their own branch and get merged once the owner has confirmed them in game. Tell the owner when it's time.
+- `ghost-jill-model` (milestone 3 ghost model) was merged into `main` on 2026-12-09.
 
 ## Test routine (the owner does the in-game parts)
 
@@ -32,7 +32,7 @@ Online two-player co-op mod for **Resident Evil 3: Nemesis (1999), GOG PC versio
 3. Launch RE3 from GOG, get into gameplay, open Cheat Engine, attach to `ResidentEvil3.exe`, **Memory View → Tools → Inject DLL** → `build\re3coop.dll`.
 4. Owner presses keys, often records a clip, then reports. Read `build\re3coop.log` afterward (lines are ~1 s apart; `=== Room` lines count seconds).
 
-DLL hotkeys: **F9** zombie ghost · **F10** ghost with Jill's model (mirrors her pose) · **F11** ghost borrows Jill's parts (toggle, test only) · **F6** next mirror mode · **F7** log Jill-vs-ghost comparison · **F8** record memory `0xA58000–0xA64000` for 8 s to `build\angle_rec.bin` · **End** unload.
+DLL hotkeys: **F10** spawn the ghost (Jill's model, welded, mirrors her pose; needs a moving zombie in the room) · **F7** log Jill-vs-ghost comparison · **F8** record memory `0xA58000–0xA64000` for 8 s to `build\angle_rec.bin` · **End** unload.
 
 ## Key findings (details in docs/memory-map.md)
 
@@ -42,15 +42,22 @@ DLL hotkeys: **F9** zombie ghost · **F10** ghost with Jill's model (mirrors her
 - Per-frame update loop `0x0042B908` calls `TypeUpdateTable[type](block)`, table at `0x00A5E508`. **Never set an entry to 0** while a character of that type exists; use the `ret` at `0x004637A5` as a no-op.
 - Clone function `0x00458080` (`block* Clone(block* src)`). Spawning only works **on the game thread** (we wrap a moving enemy's update for one frame), from an **enemy template**, followed by the game's own post-clone setup (`0x00456DB0`, `0x0045C340`). Cloning Jill directly or from another thread crashes in the renderer (`0x0041FA00`).
 - Model: mesh at block +0x14 (part count in the byte before it), skeleton header at +0x10C (Jill keeps hers at +0xE8). Parts at block +0x108, count at +0x08, 0xBC bytes each: local matrix +0x14 (rotation) / +0x28 (translation), combined matrix +0x40, link (parent matrix ptr) +0x6C, parent part ptr +0xA4. Jill has 23 parts (two extras: gun, spare forearm; #4 is the gun hand); the clone gets 21.
+- Welds: the vertices at a part's edge are drawn with the neighboring part's matrix so seams stay closed. Per part +0xA2 bit 0x10 (has weld) + +0xA8 (weld entry); block +0x11C = joint table. Installed per model by WeldSetup `0x00433A60` (`cdecl (block, blob)`). Never set the flag without the pointer: the draw code then writes off its stack and crashes.
 
-## Current state (milestone 3: ghost Player 2)
+## Current state
 
-- Ghost spawns, follows Jill (1500 units to the side), copies her **facing** and **pose** (rotation of each part).
-- Remaining model bug: with rotation-only copying, the **head floats** above the body and **extra parts lie on the floor**. Copying part area **+0x88..+0xBB** fixes both but **stretches** the body. The current build splits that area into four mirror modes (F6: 1 = +0x88, 2 = +0x94, 3 = +0xA0, 4 = +0xAC, 5 = whole area) to find the field that attaches parts without stretching. **Next step: run that test.**
-- After the model is fixed: hide/skip the extra parts, then clean up the experiment keys, merge to `main`, then milestone 4 (two PCs connected over ENet; the ghost driven by the other PC's position, facing and pose).
+- **Milestone 3 done (2026-12-09):** F10 spawns a ghost Player 2 that looks like a whole Jill (welded via WeldSetup with her weld blob), follows her 1500 units to the side, and copies her **facing** and **pose** (rotation of each part) every frame. Unload is clean.
+- **Next:** spawn without needing a moving zombie in the room (co-op needs Player 2 in every room). Today a zombie is needed for the game-thread hook and as the clone template. Lead (untested): clone a copy of Jill's block with +0x10C set to her skeleton (+0xE8); her +0x10C is 0, which may be why cloning Jill crashed. The ghost also vanishes on room change (the character list is rebuilt), so it must be re-spawned per room.
+- **Then milestone 4:** two PCs connected over ENet; the ghost driven by the other PC's position, facing and pose. The ghost has no gun (Jill's gun-hand and gun parts #4/#22 aren't in its model); revisit then.
+- Ghost parts still hold junk from the zombie clone in fields Jill keeps at 0 (see docs/memory-map.md). No visible effect so far.
+
+### How the model was fixed (history)
+
+- Remaining model bug: with rotation-only copying, the **head floats** above the body and **extra parts lie on the floor**. Copying part area **+0x88..+0xBB** fixes both but **stretches** the body. The current build splits that area into four mirror modes (F6: 1 = +0x88, 2 = +0x94, 3 = +0xA0, 4 = +0xAC, 5 = whole area) to find the field that attaches parts without stretching. **Result (2026-12-09):** only mode 3 (+0xA0..+0xAB) matters: it both attaches the parts and stretches the body. The other slices change nothing visible. Splitting it into 4-byte fields crashed on F10: copying +0xA0..+0xA3 gave the ghost Jill's +0xA2 weld flag without the matching +0xA8 pointer (see docs/memory-map.md, "Part weld data"). The current build splits it by meaning instead (F6: 1 = +0xA4 parent ptr only, 2 = weld flag bit 0x10 + +0xA8 together, 3 = whole +0xA0..+0xAB as the stretched reference, 0 = rotation only). F10/F7 part dumps now include `[weld]` lines (+0xA0, +0xA2, +0xA8, the weld entry and the first 24 stream bytes). **Result (12:56 clip):** +0xA4 does nothing; the weld pair alone attaches and stretches. Likely cause: the weld code reads joint positions from block +0x11C, which the ghost kept from the zombie clone because the game's WeldSetup (`0x00433A60`) never ran with Jill's blob. The current build tests that (F6: 1 = weld pair, the stretched reference and the mode F10 starts in; 2 = weld pair + Jill's block +0x11C; 0 = rotation only). Part dumps now also log both blocks' +0x11C and the first 23 joint-table entries (`[joint]` lines). **Result (13:04 clip): mode 2 fixes the model.** The ghost looks like a whole Jill, mirrors her, nothing on the floor, and unloading was clean. The ghost's +0x11C had been junk from the zombie clone. **Made permanent (13:08 build):** at F10 spawn the DLL calls the game's WeldSetup (`0x00433A60`) for the ghost with Jill's weld blob (found from her first welded part's +0xA8 − 8, checked against her +0x11C). The F6 modes and per-frame weld copying are gone. The ghost copies only facing and part rotations each frame. **Final test passed (13:11 clip):** WeldSetup ran (mask 0x2527, joint table `0x007189C4`); the welds were still set at F7; the ghost was a whole Jill from three camera angles in R103; unload was clean. **Cleanup (13:15 build):** F9 (zombie ghost) and F11 (borrow Jill's parts) removed; spawn messages now log as `[spawn]`; console help text updated. Confirmed in game (13:17 clip), then merged.
 
 ## Working style that has worked
 
-- Find things by reading the exe (`objdump -d -M intel ResidentEvil3.exe`) and confirming in game, rather than guessing.
+- Find things by reading the exe and confirming in game, rather than guessing. objdump isn't on this PC's PATH; MSVC's `dumpbin /disasm:nobytes /range:0xSTART,0xEND ResidentEvil3.exe` (in the Build Tools `bin\Hostx64\x86` folder) works.
+- A crash report's registers often still hold the caller's values: functions that don't touch ebx/esi/edi/ebp leave them as the caller had them.
 - Keep every experiment behind a hotkey, log everything, and make it safe to unload.
 - One change per test; ask for a short clip when the result is visual.
