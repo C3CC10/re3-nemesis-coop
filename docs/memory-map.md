@@ -101,6 +101,14 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 - The ghost disappears on a room change (the list is rebuilt). After F10 the DLL re-spawns it 30 gameplay frames (~1 s) after it goes missing from the list. **Verified 13:34:** R100 → R101, re-spawned by itself in list slot 2.
 - The frame hook doesn't run during the door animation (the frame counter stood still across the room change), so nothing of ours runs while the next room loads.
 
+### Hidden characters: flags bit 4 (found 2026-12-09)
+
+- **Flags (+0x00) bit 4 (0x10) = hidden.** The game's own switch, used by the `hide-ghost` branch for the ghost when the peer is elsewhere. **Verified (two-PC test, log 15:05):** setting it removes the model and shadow, Jill walks through the spot, and clearing it shows the ghost again, while its update keeps running the whole time.
+- Draw: the per-character loop at `0x0042BB7A` (flags bit 0 required) calls `0x004357D0(block, parts, flags, pos)`. That function returns at once if `flags & 0x10`; it also skips when `0x00425540()` is nonzero and `flags & 0x02`. `flags & 0x40` draws every part without the `0x00426790` check. The loop then clears flags bits 24-27 (`and 0F0FFFFFFh`).
+- Shadow: `0x00457130(entry, floorY, facing, flags & 0x30)` sets the entry's visible bit (+0x0E bit 2) and clears it again when the flags argument is nonzero (unless entry +0x0E bit 7). So bits 4 and 5 both turn the shadow off.
+- Sub-object list: `0x0045C450` builds the active list at `0x00A36900` from the linked list at `0x00A36340` (sub-object = block + 0x80, next at sub + 0x34, owner block at sub + 4). It leaves out a character unless flags bit 0 is set, bit 4 is clear and `(flags & 0x6000) != 0x6000`, except when the sub-object's id byte has bit 7. `0x0045C700` runs that list through `0x0045CAA0`/`0x0045C4C0`/`0x0045C570`/`0x0045C740` (contact handling, not traced further).
+- The update loop (`0x0042B908`) and the matrix loop (`0x0042BAB6`) don't test bit 4, so a hidden character keeps updating.
+
 ### Aim targets (found 2026-12-09)
 
 - Jill locked her aim onto the ghost (13:40 clip). The target picker is `0x00452930(block, …)`, called from `0x0046441A`/`0x00464430`/`0x00464517`. It walks list slots 2+ and skips a character unless: flags (+0x00) bit 0 is set, **`+0x47 & 0xC0` is 0**, and health (+0xCC) ≥ 0. Then it does a distance and line-of-sight check, using the part at +0x121. It writes the nearest target to **block +0x110**, or the block itself if there is none. That's why Jill's +0x110 normally points at Jill.
@@ -168,6 +176,7 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
 | Gameplay frame | `0x0042B0E0` | Runs once per gameplay frame (~30/s). Contains the character update loop, Jill's update (edi = `0x00A5CBF4` from `0x0042B999`) and the matrix/shadow loop at `0x0042BAA0`. Our hook is the call at `0x0042B8EA`. |
 | Character update loop | `0x0042B908` | Each frame, walks list slots 1+ and calls `TypeUpdateTable[type](block)` for every character whose flags (block + 0) have bit 0 set and block + 0x47 bit 7 clear. |
 | Shadow update | `0x00457130` | cdecl `(entry, floorY, facing, flags)`. Copies a character's position, floor height (+0x122) and facing into its shadow entry. |
+| Character draw | `0x004357D0` | `(block, parts, flags, pos)`, called per character from `0x0042BBA6`. Returns at once if flags & 0x10 (hidden). |
 | Damage applied | | |
 | Item pickup | | |
 | Door transition | | |

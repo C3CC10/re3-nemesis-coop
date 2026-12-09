@@ -136,9 +136,11 @@ static void PrintState() {
         uintptr_t block = Read<uint32_t>(addr::CharList + slot * 4);
         Character c{};
         if (block && ReadCharacter(block, c)) {
-            Log("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)%s\n",
+            // Flags bit 4 = hidden (see kFlagHidden).
+            bool hidden = (Read<uint32_t>(block) & 0x10) != 0;
+            Log("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)%s%s\n",
                    slot, c.type, c.health, c.x, c.y, c.z,
-                   c.health < 0 ? "  [dead]" : "");
+                   c.health < 0 ? "  [dead]" : "", hidden ? "  [hidden]" : "");
         } else {
             Log("  slot %2d  (unreadable)\n", slot);
         }
@@ -230,10 +232,17 @@ constexpr uint16_t kPacketVersion = 1;
 constexpr int  kNetParts          = 24;   // Jill has 23 parts
 constexpr int  kPartPoseSize      = 0x14; // part +0x14..+0x27: local rotation
 constexpr LONG kPeerTimeoutFrames = 60;   // ~2 s without packets: freeze the ghost
+constexpr LONG kPeerGoneFrames    = 300;  // ~10 s without packets: hide the ghost
 constexpr int  kDefaultPort       = 27300;
 // Our own packets coming back (loopback test) are shown this far to the
 // side, so the ghost doesn't stand inside Jill.
 constexpr int32_t kLoopbackOffsetX = 1500;
+// Character flags (block +0x00) bit 4: the game's own "hidden" bit. The draw
+// function 0x004357D0 returns at once, the shadow update 0x00457130 switches
+// the shadow off (flags & 0x30), and 0x0045C450 leaves the character out of
+// the active sub-object (contact) list. The update loop doesn't check it, so
+// a hidden ghost still gets its update call and can show itself again.
+constexpr uint32_t kFlagHidden = 0x10;
 
 #pragma pack(push, 1)
 struct StatePacket {
@@ -430,26 +439,47 @@ static void NetReceive() {
     }
 }
 
-// Ghost update with the network on: show the newest peer state. If there is
-// none, it's too old, or the peer is in another room, the ghost keeps its
-// last pose (hiding it there is a later step).
+// Sets or clears the hidden bit. Game thread only: the game also rewrites
+// these flags, but never while our update is running.
+static void SetGhostHidden(uintptr_t ghost, bool hidden) {
+    __try {
+        volatile uint32_t* flags = reinterpret_cast<volatile uint32_t*>(ghost);
+        uint32_t f = *flags;
+        uint32_t want = hidden ? (f | kFlagHidden) : (f & ~kFlagHidden);
+        if (want != f) *flags = want;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// Ghost update with the network on:
+// - peer in our room, packets arriving: visible, shows the newest state;
+// - packets stopped for 2-10 s while the peer was in our room (a door
+//   animation or a menu on the other PC, where its hook doesn't run):
+//   visible, keeps its last pose;
+// - peer in another room, nothing received yet, or no packets for 10 s
+//   (the other game closed): hidden.
+// The hidden bit is set every frame, not only on a status change, because a
+// respawned ghost starts hidden (see DoSpawnOnGameThread).
 static void ApplyPeerState(uintptr_t ghost) {
-    enum { kShowing, kNoData, kStale, kOtherRoom };
+    enum { kShowing, kNoData, kOtherRoom, kGone, kStale };
     static int lastStatus = -1;
     int status = kShowing;
+    LONG age = g_hookFrames - g_peerFrame;
     if (!g_havePeer) status = kNoData;
-    else if (g_hookFrames - g_peerFrame > kPeerTimeoutFrames) status = kStale;
     else if (g_peer.stage != Read<int16_t>(addr::Stage) || g_peer.room != Read<int16_t>(addr::Room))
         status = kOtherRoom;
+    else if (age > kPeerGoneFrames) status = kGone;
+    else if (age > kPeerTimeoutFrames) status = kStale;
     if (status != lastStatus) {
         lastStatus = status;
         switch (status) {
         case kShowing:   Log("[net] Ghost shows the peer.\n"); break;
-        case kNoData:    Log("[net] Ghost waits: nothing received yet.\n"); break;
-        case kStale:     Log("[net] Ghost frozen: no packets for %ld frames.\n", kPeerTimeoutFrames); break;
-        case kOtherRoom: Log("[net] Ghost frozen: the peer is in R%X%02X.\n", g_peer.stage + 1, g_peer.room); break;
+        case kNoData:    Log("[net] Ghost hidden: nothing received yet.\n"); break;
+        case kOtherRoom: Log("[net] Ghost hidden: the peer is in R%X%02X.\n", g_peer.stage + 1, g_peer.room); break;
+        case kGone:      Log("[net] Ghost hidden: no packets for %ld frames (other game closed?).\n", kPeerGoneFrames); break;
+        case kStale:     Log("[net] Ghost frozen: no packets for %ld frames (door or menu on the other PC?).\n", kPeerTimeoutFrames); break;
         }
     }
+    SetGhostHidden(ghost, status == kNoData || status == kOtherRoom || status == kGone);
     if (status != kShowing) return;
 
     __try {
@@ -683,6 +713,11 @@ static bool DoSpawnOnGameThread(bool verbose) {
     uint32_t jillFlags = Read<uint32_t>(addr::Player);
     uint8_t  jill47    = Read<uint8_t>(addr::Player + 0x47);
     *reinterpret_cast<uint32_t*>(source) |= 1;
+    // With the network on, start hidden: ApplyPeerState shows the ghost on
+    // its first update if the peer is in this room. Without this it would
+    // flash at Jill's spot for a frame after every room change.
+    if (NetReady()) *reinterpret_cast<uint32_t*>(source) |= kFlagHidden;
+    else            *reinterpret_cast<uint32_t*>(source) &= ~kFlagHidden;
     // +0x47 bit 6: Jill's aim and weapon hit checks (0x00452930 and others
     // test +0x47 & 0xC0) skip characters with it set. Enemies set it on
     // themselves while they can't be hit. The update loop only checks bit 7.
@@ -797,7 +832,8 @@ static void __cdecl FrameHook() {
     if (g_spawnPending && InterlockedExchange(&g_spawnPending, 0)) {
         if (DoSpawnOnGameThread(true)) {
             InterlockedExchange(&g_ghostWanted, 1);
-            Log("[spawn] The ghost now follows you into every room.\n");
+            Log(NetReady() ? "[spawn] The ghost comes along into every room you enter and shows only while the peer is in yours.\n"
+                           : "[spawn] The ghost now follows you into every room.\n");
         }
         return;
     }
@@ -909,7 +945,7 @@ static DWORD WINAPI MainThread(LPVOID module) {
     Log(g_hookInstalled ? "[hook] Game-thread hook installed at 0x%08X.\n"
                         : "[hook] Could not install the game-thread hook at 0x%08X. F10 won't work.\n",
         static_cast<unsigned>(addr::FrameHookSite));
-    Log("F10 = spawn the ghost Player 2 (any room; it then follows you into every room). "
+    Log("F10 = spawn the ghost Player 2 (any room; it comes along into every room, visible while the peer is in yours). "
         "F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
 
     // Check the END key every 50 ms; print the state once per second.
