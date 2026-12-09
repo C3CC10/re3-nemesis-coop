@@ -24,7 +24,7 @@
     <CheatEntry>
       <ID>9</ID>
       <Description>"Y"</Description>
-      <ShowAsSigned>0</ShowAsSigned>
+      <ShowAsSigned>1</ShowAsSigned>
       <VariableType>4 Bytes</VariableType>
       <Address>00A5CC2C</Address>
     </CheatEntry>
@@ -42,6 +42,16 @@
       <ShowAsSigned>0</ShowAsSigned>
       <VariableType>2 Bytes</VariableType>
       <Address>00A61FA8</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>13</ID>
+      <Description>"Enemy 1 Health"</Description>
+      <ShowAsSigned>0</ShowAsSigned>
+      <VariableType>2 Bytes</VariableType>
+      <Address>00A5CDD0</Address>
+      <Offsets>
+        <Offset>CC</Offset>
+      </Offsets>
     </CheatEntry>
   </CheatEntries>
   <UserdefinedSymbols/>

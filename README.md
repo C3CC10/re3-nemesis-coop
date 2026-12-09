@@ -21,8 +21,8 @@ Online two-player co-op for the full campaign of **Resident Evil 3: Nemesis (199
 ## Roadmap
 
 - [ ] 0. Announce project; confirm no existing classic RE3 co-op mod
-- [ ] 1. Memory map: Jill's position, health, current room, enemy list
-- [ ] 2. Injected DLL that reads and prints those values
+- [x] 1. Memory map: Jill's position, health, current room, enemy list
+- [x] 2. Injected DLL that reads and prints those values
 - [ ] 3. Ghost Player 2 drawn in the same room
 - [ ] 4. Two PCs connected over ENet
 - [ ] 5. Ghost driven by the other PC's position (proof of concept)
