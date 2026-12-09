@@ -20,7 +20,7 @@ Notes on where the game keeps its data in memory. Addresses are for the GOG exec
 | Position X | `0x00A5CC28` (`ResidentEvil3.exe+0x65CC28`) | 4 bytes, signed | Verified: editing moves Jill. Health − 0x98. |
 | Position Y (height) | `0x00A5CC2C` (`ResidentEvil3.exe+0x65CC2C`) | 4 bytes, signed | Verified: 0 at ground level, −1800 on a raised walkway. Negative is up. |
 | Position Z | `0x00A5CC30` (`ResidentEvil3.exe+0x65CC30`) | 4 bytes, signed | Verified: editing moves Jill. Health − 0x90. |
-| Facing angle | | | |
+| Facing angle (Y) | `0x00A5CC62` (block + 0x6E) | 2 bytes | 4096 = one full turn, not wrapped (use `& 0xFFF`). X/Z angles at +0x6C/+0x70 (0). The root matrix at +0x20 is rebuilt from these each frame. Found by matching a memory recording against the matrix. |
 | Health | `0x00A5CCC0` (`ResidentEvil3.exe+0x65CCC0`) | 2 bytes | Static, in .data. Max 200. Verified: setting 20 shows Danger. |
 | Status (fine/caution/danger/poison) | | | |
 | Current animation | | | |

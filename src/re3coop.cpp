@@ -63,6 +63,7 @@ namespace off {
     constexpr uintptr_t Y      = 0x38; // int32, negative is up
     constexpr uintptr_t Z      = 0x3C; // int32
     constexpr uintptr_t Type   = 0x4A; // uint8
+    constexpr uintptr_t Facing = 0x6E; // int16, Y angle, 4096 = one turn (X at 0x6C, Z at 0x70)
     constexpr uintptr_t Health = 0xCC; // int16, below 0 = dead
 }
 
@@ -160,9 +161,51 @@ static int g_ghostType = -1; // table entry we installed, restored on unload
 static volatile LONG g_mirrorPose = 0;
 static volatile bool g_borrowingPartsFlag = false;
 
+// Mirror modes (F12 cycles). A part is 0xBC bytes:
+//   +0x14 local matrix: rotation (9 shorts) at +0x14..+0x25, translation at +0x28..+0x33
+//   +0x40 combined matrix (parent x local), used as the parent of child parts
+//   +0x74..+0x7F rotation angles (shorts)
+static volatile LONG g_mirrorMode = 1;
+static uint8_t g_ghostPartsSnapshot[32 * 0xBC];
+static unsigned g_ghostPartsSnapshotCount = 0;
+static volatile LONG g_restoreParts = 0; // set on mode change, done in GhostUpdate
+static const char* kMirrorModeNames[] = {
+    "0: full part copy (stretched)",
+    "1: local rotation only (+0x14)",
+    "2: combined rotation only (+0x40)",
+    "3: rotation angles only (+0x74)",
+    "4: local rotation + angles",
+};
+constexpr int kMirrorModes = 5;
+
+static void CopyPartRange(uintptr_t jp, uintptr_t jEnd, uintptr_t jb,
+                          uintptr_t gp, uintptr_t gEnd, uintptr_t ghost,
+                          unsigned i, unsigned from, unsigned to) {
+    for (unsigned k = from; k < to; k += 4) {
+        uint32_t v = Read<uint32_t>(jp + i * 0xBC + k);
+        if (v >= jp && v < jEnd) {
+            uint32_t r = static_cast<uint32_t>(v - jp + gp);
+            if (r >= gEnd) continue;
+            v = r;
+        } else if (v >= jb && v < jb + 0x1FC) {
+            v = static_cast<uint32_t>(v - jb + ghost);
+        }
+        *reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k) = v;
+    }
+}
+
 static void MirrorJillPose(uintptr_t ghost) {
     __try {
+        if (InterlockedExchange(&g_restoreParts, 0) && g_ghostPartsSnapshotCount) {
+            uintptr_t gp0 = Read<uint32_t>(ghost + 0x108);
+            memcpy(reinterpret_cast<void*>(gp0), g_ghostPartsSnapshot, g_ghostPartsSnapshotCount * 0xBC);
+        }
         uintptr_t jb = addr::Player;
+        // Facing: rotation angles X/Y/Z at block +0x6C/+0x6E/+0x70 (4096 = one
+        // turn). The game rebuilds the root matrix (+0x20) from these each frame.
+        for (unsigned k = 0x6C; k < 0x72; k += 2)
+            *reinterpret_cast<volatile uint16_t*>(ghost + k) = Read<uint16_t>(jb + k);
+
         uintptr_t jp = Read<uint32_t>(jb + 0x108);
         unsigned  jc = Read<uint8_t>(jb + 0x08);
         uintptr_t gp = Read<uint32_t>(ghost + 0x108);
@@ -170,18 +213,15 @@ static void MirrorJillPose(uintptr_t ghost) {
         if (!jp || !gp || jc > 32 || gc > 32) return;
         unsigned n = jc < gc ? jc : gc;
         uintptr_t jEnd = jp + jc * 0xBC, gEnd = gp + gc * 0xBC;
+        int mode = g_mirrorMode;
         for (unsigned i = 0; i < n; ++i) {
-            for (unsigned k = 0; k < 0xBC; k += 4) {
-                uint32_t v = Read<uint32_t>(jp + i * 0xBC + k);
-                auto dst = reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k);
-                if (v >= jp && v < jEnd) {
-                    uint32_t r = static_cast<uint32_t>(v - jp + gp);
-                    if (r >= gEnd) continue;      // points at a part the ghost lacks: keep its own value
-                    v = r;
-                } else if (v >= jb && v < jb + 0x1FC) {
-                    v = static_cast<uint32_t>(v - jb + ghost);
-                }
-                *dst = v;
+            switch (mode) {
+            case 0: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0xBC); break;
+            case 1: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28); break;
+            case 2: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x40, 0x54); break;
+            case 3: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
+            case 4: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28);
+                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -189,6 +229,30 @@ static void MirrorJillPose(uintptr_t ghost) {
         if (!logged) { logged = true; Log("[mirror] exception while copying pose, mirroring off.\n"); }
         InterlockedExchange(&g_mirrorPose, 0);
     }
+}
+
+static void DumpParts(const char* label, uintptr_t block); // defined below
+
+// F7: compare Jill and the ghost right now (parts + first 0x100 bytes of the blocks).
+static void DumpCompare() {
+    if (!g_ghostBlock) { Log("[F7] No ghost.\n"); return; }
+    Log("[F7] ---- compare, mirror mode %s ----\n", kMirrorModeNames[g_mirrorMode]);
+    DumpParts("jill ", addr::Player);
+    DumpParts("ghost", g_ghostBlock);
+    __try {
+        for (unsigned k = 0; k < 0x100; k += 2) {
+            uint16_t a = Read<uint16_t>(addr::Player + k), b = Read<uint16_t>(g_ghostBlock + k);
+            if (a != b) Log("[F7] block +0x%03X jill %6d (0x%04X)  ghost %6d (0x%04X)\n",
+                            k, static_cast<int16_t>(a), a, static_cast<int16_t>(b), b);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[F7] block read failed\n"); }
+}
+
+static void CycleMirrorMode() {
+    LONG m = (g_mirrorMode + 1) % kMirrorModes;
+    InterlockedExchange(&g_restoreParts, 1); // undo the previous mode's writes first
+    InterlockedExchange(&g_mirrorMode, m);
+    Log("[F6] Mirror mode %s\n", kMirrorModeNames[m]);
 }
 
 static void __cdecl GhostUpdate(uintptr_t block) {
@@ -348,8 +412,13 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     if (g_spawnJillModel) {
         DumpParts("jill ", addr::Player);
         DumpParts("ghost", block);
+        g_ghostPartsSnapshotCount = Read<uint8_t>(block + 0x08);
+        if (g_ghostPartsSnapshotCount > 32) g_ghostPartsSnapshotCount = 32;
+        memcpy(g_ghostPartsSnapshot, reinterpret_cast<const void*>(Read<uint32_t>(block + 0x108)),
+               g_ghostPartsSnapshotCount * 0xBC);
         InterlockedExchange(&g_mirrorPose, 1);
-        Log("[mirror] Ghost now copies Jill's pose every frame.\n");
+        Log("[mirror] Ghost now copies Jill's pose every frame. Mode %s (F6 to change, F7 to compare)\n",
+            kMirrorModeNames[g_mirrorMode]);
     } else {
         InterlockedExchange(&g_mirrorPose, 0);
     }
@@ -427,6 +496,34 @@ static void RequestSpawn(bool jillModel) {
         static_cast<unsigned>(g_wrappedOriginal));
 }
 
+// F8: record memory 0xA58000-0xA64000 every 33 ms for 8 s into build\angle_rec.bin.
+// Used offline to find the value that tracks Jill's facing (computed from her
+// root matrix at block + 0x20). File: "RE3R" magic, u32 start, u32 size,
+// u32 samples, then samples * size raw bytes.
+static void RecordRegion(HMODULE module) {
+    constexpr uintptr_t kStart = 0x00A58000, kSize = 0xC000;
+    constexpr int kSamples = 240;
+    char path[MAX_PATH];
+    GetModuleFileNameA(module, path, MAX_PATH);
+    char* slash = strrchr(path, '\\');
+    if (slash) strcpy_s(slash + 1, path + MAX_PATH - (slash + 1), "angle_rec.bin");
+    FILE* f = nullptr;
+    fopen_s(&f, path, "wb");
+    if (!f) { Log("[F8] Could not open %s\n", path); return; }
+    uint32_t header[4] = { 0x52335245u /* "ER3R" */, kStart, kSize, kSamples };
+    fwrite(header, sizeof(header), 1, f);
+    static uint8_t buf[kSize];
+    Log("[F8] Recording for 8 seconds: turn LEFT slowly, then RIGHT slowly.\n");
+    for (int i = 0; i < kSamples; ++i) {
+        __try { memcpy(buf, reinterpret_cast<const void*>(kStart), kSize); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { memset(buf, 0, kSize); }
+        fwrite(buf, kSize, 1, f);
+        Sleep(33);
+    }
+    fclose(f);
+    Log("[F8] Done. Saved %s\n", path);
+}
+
 static DWORD WINAPI MainThread(LPVOID module) {
     OpenLog(static_cast<HMODULE>(module));
     g_vehHandle = AddVectoredExceptionHandler(1, CrashReporter);
@@ -451,6 +548,16 @@ static DWORD WINAPI MainThread(LPVOID module) {
         bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
         if (f11Down && !f11WasDown) ToggleBorrowParts();
         f11WasDown = f11Down;
+        static bool f6WasDown = false, f7WasDown = false;
+        bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        if (f6Down && !f6WasDown) CycleMirrorMode();
+        if (f7Down && !f7WasDown) DumpCompare();
+        f6WasDown = f6Down; f7WasDown = f7Down;
+        static bool f8WasDown = false;
+        bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8Down && !f8WasDown) RecordRegion(static_cast<HMODULE>(module));
+        f8WasDown = f8Down;
         if (tick % 20 == 0) PrintState();
         ++tick;
         Sleep(50);
