@@ -165,21 +165,19 @@ static volatile bool g_borrowingPartsFlag = false;
 //   +0x14 local matrix: rotation (9 shorts) at +0x14..+0x25, translation at +0x28..+0x33
 //   +0x40 combined matrix (parent x local), used as the parent of child parts
 //   +0x74..+0x7F rotation angles (shorts)
-static volatile LONG g_mirrorMode = 5;
+static volatile LONG g_mirrorMode = 1;
 static uint8_t g_ghostPartsSnapshot[32 * 0xBC];
 static unsigned g_ghostPartsSnapshotCount = 0;
 static volatile LONG g_restoreParts = 0; // set on mode change, done in GhostUpdate
 static const char* kMirrorModeNames[] = {
-    "0: full part copy (stretched)",
-    "1: local rotation only (+0x14)",
-    "2: combined rotation only (+0x40)",
-    "3: rotation angles only (+0x74)",
-    "4: local rotation + angles",
-    "5: all except translation (+0x28..+0x3B) and combined matrix (+0x40..+0x5F)",
-    "6: all except combined matrix (+0x40..+0x5F)",
-    "7: all except translation (+0x28..+0x3B)",
+    "0: rotation only (+0x14..+0x27)",
+    "1: rotation + +0x88..+0x93",
+    "2: rotation + +0x94..+0x9F",
+    "3: rotation + +0xA0..+0xAB",
+    "4: rotation + +0xAC..+0xBB",
+    "5: rotation + +0x88..+0xBB (connected but stretched)",
 };
-constexpr int kMirrorModes = 8;
+constexpr int kMirrorModes = 6;
 
 static void CopyPartRange(uintptr_t jp, uintptr_t jEnd, uintptr_t jb,
                           uintptr_t gp, uintptr_t gEnd, uintptr_t ghost,
@@ -218,20 +216,13 @@ static void MirrorJillPose(uintptr_t ghost) {
         uintptr_t jEnd = jp + jc * 0xBC, gEnd = gp + gc * 0xBC;
         int mode = g_mirrorMode;
         for (unsigned i = 0; i < n; ++i) {
+            CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28); // rotation, always
             switch (mode) {
-            case 0: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0xBC); break;
-            case 1: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28); break;
-            case 2: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x40, 0x54); break;
-            case 3: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
-            case 4: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28);
-                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
-            case 5: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x28);
-                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x3C, 0x40);
-                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x60, 0xBC); break;
-            case 6: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x40);
-                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x60, 0xBC); break;
-            case 7: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x28);
-                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x3C, 0xBC); break;
+            case 1: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x88, 0x94); break;
+            case 2: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x94, 0xA0); break;
+            case 3: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0xA0, 0xAC); break;
+            case 4: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0xAC, 0xBC); break;
+            case 5: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x88, 0xBC); break;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
