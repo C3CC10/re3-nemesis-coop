@@ -165,7 +165,7 @@ static volatile bool g_borrowingPartsFlag = false;
 //   +0x14 local matrix: rotation (9 shorts) at +0x14..+0x25, translation at +0x28..+0x33
 //   +0x40 combined matrix (parent x local), used as the parent of child parts
 //   +0x74..+0x7F rotation angles (shorts)
-static volatile LONG g_mirrorMode = 1;
+static volatile LONG g_mirrorMode = 5;
 static uint8_t g_ghostPartsSnapshot[32 * 0xBC];
 static unsigned g_ghostPartsSnapshotCount = 0;
 static volatile LONG g_restoreParts = 0; // set on mode change, done in GhostUpdate
@@ -175,8 +175,11 @@ static const char* kMirrorModeNames[] = {
     "2: combined rotation only (+0x40)",
     "3: rotation angles only (+0x74)",
     "4: local rotation + angles",
+    "5: all except translation (+0x28..+0x3B) and combined matrix (+0x40..+0x5F)",
+    "6: all except combined matrix (+0x40..+0x5F)",
+    "7: all except translation (+0x28..+0x3B)",
 };
-constexpr int kMirrorModes = 5;
+constexpr int kMirrorModes = 8;
 
 static void CopyPartRange(uintptr_t jp, uintptr_t jEnd, uintptr_t jb,
                           uintptr_t gp, uintptr_t gEnd, uintptr_t ghost,
@@ -222,6 +225,13 @@ static void MirrorJillPose(uintptr_t ghost) {
             case 3: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
             case 4: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x14, 0x28);
                     CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x74, 0x80); break;
+            case 5: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x28);
+                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x3C, 0x40);
+                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x60, 0xBC); break;
+            case 6: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x40);
+                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x60, 0xBC); break;
+            case 7: CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x00, 0x28);
+                    CopyPartRange(jp, jEnd, jb, gp, gEnd, ghost, i, 0x3C, 0xBC); break;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -239,6 +249,22 @@ static void DumpCompare() {
     Log("[F7] ---- compare, mirror mode %s ----\n", kMirrorModeNames[g_mirrorMode]);
     DumpParts("jill ", addr::Player);
     DumpParts("ghost", g_ghostBlock);
+    __try {
+        uintptr_t jp = Read<uint32_t>(addr::Player + 0x108), gp = Read<uint32_t>(g_ghostBlock + 0x108);
+        unsigned jc = Read<uint8_t>(addr::Player + 0x08), gc = Read<uint8_t>(g_ghostBlock + 0x08);
+        unsigned n = jc < gc ? jc : gc;
+        if (n > 32) n = 32;
+        for (unsigned i = 0; i < n; ++i) {
+            for (unsigned k = 0; k < 0xBC; k += 4) {
+                uint32_t a = Read<uint32_t>(jp + i * 0xBC + k), b = Read<uint32_t>(gp + i * 0xBC + k);
+                if (a == b) continue;
+                bool aPtr = a >= jp && a < jp + jc * 0xBC, bPtr = b >= gp && b < gp + gc * 0xBC;
+                if (aPtr && bPtr && a - jp == b - gp) continue; // same relative pointer
+                if (a - addr::Player == b - g_ghostBlock && a - addr::Player < 0x1FC) continue;
+                Log("[F7] part #%2u +0x%02X jill 0x%08X  ghost 0x%08X\n", i, k, a, b);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[F7] part diff failed\n"); }
     __try {
         for (unsigned k = 0; k < 0x100; k += 2) {
             uint16_t a = Read<uint16_t>(addr::Player + k), b = Read<uint16_t>(g_ghostBlock + k);
