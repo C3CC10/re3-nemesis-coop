@@ -64,13 +64,19 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 
 | Value | Address / pointer path | Type | Notes |
 | --- | --- | --- | --- |
-| Enemy list base | | | |
-| Max enemies per room | | | |
-| Enemy struct size | | | |
-| Enemy type | | | offset in struct |
-| Enemy position | | | offset in struct |
-| Enemy health | | | offset in struct |
+| Character list | `0x00A5CDC4` | array of 4-byte pointers | Rebuilt on every room load. Slot 0 = Jill (`0x00A5CBF4`). Slot 1 = static block at `0x00A5CE70` (partner?). Slots 2+ (`0x00A5CDCC`…) = room characters in spawn order, one per enemy. Verified: slot 3 tracked one zombie's health down to −1. |
+| End of list | `0x00A5CE6C` | 4-byte pointer | Enemy loops run from `0x00A5CDCC` until this value. Enemy count = (end − `0x00A5CDCC`) / 4. Up to 42 slots. |
+| Character block | — | — | Same layout for Jill and enemies. Jill's block starts at `0x00A5CBF4`. |
+| Type | +0x4A | 1 byte | 0x34/0x35/0x36: health saved separately, likely Nemesis. |
+| Position X / Y / Z | +0x34 / +0x38 / +0x3C | 4 bytes, signed each | Same as Jill. |
+| Health | +0xCC | 2 bytes, signed | Verified on a zombie: −1 when killed. A fresh zombie showed 60. |
 | Enemy state / AI | | | offset in struct |
+
+### Character list observations
+
+- In one room, slots 3–6 pointed to blocks exactly `0xA10` bytes apart (`0x006752B8`, `0x00675CC8`, `0x006766D8`, `0x006770E8`), likely a pool of enemy blocks.
+- Slot 2 sometimes points outside that pool (`0x0065532C`, `0x006553F8`). Its role isn't confirmed yet.
+- Enemy block addresses change from room to room. Always find enemies through the list, never by fixed address.
 
 ## Functions
 
