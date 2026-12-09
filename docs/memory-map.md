@@ -171,3 +171,14 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
 | Damage applied | | |
 | Item pickup | | |
 | Door transition | | |
+
+## Network link (milestone 4, verified 2026-12-09)
+
+Our own code, not the game's, but recorded here so the packet layout has one place.
+
+- Plain Winsock UDP, non-blocking, port from `build\re3coop.ini` (`port=27300`, `peer=IP:port`). `SIO_UDP_CONNRESET` is turned off: otherwise Windows turns an ICMP "port unreachable" from a peer that isn't running yet into a `WSAECONNRESET` error on the next `recvfrom`.
+- All socket work runs on the game thread inside the frame hook (`0x0042B8EA` → `FrameHook`): read every waiting packet, keep the newest, then send one `StatePacket` per gameplay frame (~30/s). No network thread, so no locking against the game.
+- `StatePacket` (packed, 520 bytes): magic `0x4F433352`, version 1, part count, reserved, session id (random per DLL load), sequence number, stage, room, X/Y/Z (block +0x34/+0x38/+0x3C), floor (+0x122), angles (+0x6C/+0x6E/+0x70), then 24 part poses of 0x14 bytes from the parts array (+0x108).
+- Receiver drops packets with a bad size/magic/version, and older sequence numbers from the same session. A packet with our own session id is our echo (loopback test) and is shown 1500 units to the side.
+- The ghost shows the newest packet; it freezes if there's none, it's older than 60 frames, or the peer's stage/room differs.
+- Verified: loopback (13:49 clip) and two PCs on a LAN (14:37 clip): ~30 packets/s each way, 0 dropped.
