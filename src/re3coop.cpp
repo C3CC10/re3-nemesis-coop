@@ -58,6 +58,12 @@ namespace addr {
     // A single 'ret' (0xC3) inside the game's code. Used as a do-nothing
     // update function on unload, so a leftover ghost just freezes in place.
     constexpr uintptr_t GameRet         = 0x004637A5;
+    // Game-thread hook point. The per-frame gameplay function (0x0042B0E0)
+    // has a 5-byte 'call 0x00426730' here, right before it updates the
+    // characters. That callee only sets bit 0x04000000 in 0x00A5C880.
+    // The call runs on every gameplay frame, in any room, with or without enemies.
+    constexpr uintptr_t FrameHookSite   = 0x0042B8EA;
+    constexpr uintptr_t FrameHookTarget = 0x00426730;
 }
 
 // ---- Offsets inside a character block (same for Jill and enemies) ----------
@@ -68,10 +74,17 @@ namespace off {
     constexpr uintptr_t Type   = 0x4A; // uint8
     constexpr uintptr_t Facing = 0x6E; // int16, Y angle, 4096 = one turn (X at 0x6C, Z at 0x70)
     constexpr uintptr_t Health = 0xCC; // int16, below 0 = dead
+    // int16, floor height under the character (same units as Y). The game's
+    // per-frame loop at 0x0042BAA0 draws each character's shadow at this
+    // height (0x00457130); X/Z come from the position at +0x34.
+    constexpr uintptr_t Floor  = 0x122;
 }
 
 constexpr int kFirstEnemySlot = 2;
 constexpr int kMaxSlots       = 42;
+
+// Counts calls to our frame hook (game thread); printed with the state.
+static volatile LONG g_hookFrames = 0;
 
 template <typename T>
 T Read(uintptr_t address) { return *reinterpret_cast<volatile T*>(address); }
@@ -111,7 +124,7 @@ static void PrintState() {
 
     Log("\n=== Room R%X%02X | Jill HP %d | pos (%d, %d, %d) ===\n",
            stage + 1, room, jill.health, jill.x, jill.y, jill.z);
-    Log("Characters after Jill's slots: %d\n", count);
+    Log("Characters after Jill's slots: %d | frame hook calls: %ld\n", count, g_hookFrames);
 
     for (int i = 0; i < count; ++i) {
         int slot = kFirstEnemySlot + i;
@@ -230,9 +243,9 @@ static void DumpCompare() {
 }
 
 // Gives the ghost Jill's welds the same way the game sets them up for Jill:
-// WeldSetup(block, blob) with her model's weld blob. Without this the ghost
-// has no welds (floating head, loose legs), and its block +0x11C is junk left
-// in the zombie clone (copying only the per-part welds stretched the body).
+// WeldSetup(block, blob) with her model's weld blob. The clone builds fresh
+// parts without welds (floating head, loose legs). With a zombie template the
+// block +0x11C was junk, and copying only the per-part welds stretched the body.
 // The blob address isn't stored anywhere, but WeldSetup leaves two traces in
 // Jill's block that pin it down: her first welded part's +0xA8 is blob + 8,
 // and her block +0x11C is blob + (u16)blob[4]. Both are checked before calling.
@@ -277,6 +290,9 @@ static void __cdecl GhostUpdate(uintptr_t block) {
     *pos(block, off::X) = *pos(addr::Player, off::X) + 1500;
     *pos(block, off::Y) = *pos(addr::Player, off::Y);
     *pos(block, off::Z) = *pos(addr::Player, off::Z);
+    // Jill's update keeps her floor height current; nothing does it for the
+    // ghost, so without this its shadow stays at the height where it spawned.
+    *reinterpret_cast<volatile int16_t*>(block + off::Floor) = Read<int16_t>(addr::Player + off::Floor);
     if (g_mirrorPose) MirrorJillPose(block);
 }
 
@@ -290,15 +306,14 @@ static int RecordException(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// The spawn runs on the GAME thread: F10 wraps a moving enemy's update
-// function; on the next frame the wrapper spawns the ghost (the same place
-// self-duplicating enemies clone themselves), then unwraps itself.
-// TODO (co-op): needs a moving enemy in the room, both for the game-thread
-// hook and as the clone template. Remove that dependency for milestone 4.
-using UpdateFn = void(__cdecl*)(uintptr_t block);
+// The spawn runs on the GAME thread: F10 only sets g_spawnPending, and our
+// frame hook (FrameHook, below) spawns the ghost on the next gameplay frame,
+// just before the game updates its characters. The clone template is a copy
+// of Jill's own block, so no enemy is needed.
 static volatile LONG g_spawnPending = 0;
-static uint8_t   g_wrappedType = 0;
-static uintptr_t g_wrappedOriginal = 0;
+// Set by F10. From then on the frame hook re-spawns the ghost whenever it's
+// missing from the character list (the game rebuilds the list in every room).
+static volatile LONG g_ghostWanted = 0;
 
 // Logs a character's body-part table (block + 0x108, count in block + 0x08,
 // 0xBC bytes per part). Fields as written by the model builder at 0x435F30.
@@ -359,7 +374,24 @@ static void DumpParts(const char* label, uintptr_t block) {
     }
 }
 
-static void DoSpawnOnGameThread(uintptr_t enemy) {
+// Logs a block's raw bytes, 16 per line, so templates can be compared later.
+static void DumpBlock(const char* label, uintptr_t block, size_t size) {
+    for (size_t o = 0; o < size; o += 16) {
+        Log("[block] %s +%03X  %08X %08X %08X %08X\n", label, static_cast<unsigned>(o),
+            Read<uint32_t>(block + o), Read<uint32_t>(block + o + 4),
+            Read<uint32_t>(block + o + 8), Read<uint32_t>(block + o + 12));
+    }
+}
+
+// The clone copies 0x1FC bytes from its source, but Jill's block is directly
+// followed by the character list (0x00A5CDC4), so it's only 0x1D0 bytes long.
+// Cloning her block as is would copy list pointers into the ghost's last 0x2C
+// bytes, so the template lives in our own buffer instead.
+constexpr size_t kCloneSize     = 0x1FC;
+constexpr size_t kJillBlockSize = addr::CharList - addr::Player; // 0x1D0
+
+// Returns false if nothing was spawned. `verbose` adds the part and block dumps.
+static bool DoSpawnOnGameThread(bool verbose) {
     using CloneFn = uintptr_t(__cdecl*)(uintptr_t source);
     using CollisionFn = void(__cdecl*)(uintptr_t, int, uint32_t, int, uintptr_t);
     using RegisterFn = void(__cdecl*)(uintptr_t, int);
@@ -367,33 +399,45 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     auto setupCollide = reinterpret_cast<CollisionFn>(addr::SetupCollision);
     auto registerSub  = reinterpret_cast<RegisterFn>(addr::RegisterSubObj);
 
+    uintptr_t end = Read<uint32_t>(addr::CharListEnd);
+    int used = (end >= addr::CharList) ? static_cast<int>((end - addr::CharList) / 4) : kMaxSlots;
+    if (used >= kMaxSlots - 1) { Log("[spawn] Character list full (%d slots used).\n", used); return false; }
+
     const uint8_t ghostType = 0x00;
     auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
     table[ghostType] = reinterpret_cast<uintptr_t>(&GhostUpdate);
     g_ghostType = ghostType;
 
-    static uint8_t source[0x1FC];
-    memcpy(source, reinterpret_cast<const void*>(enemy), sizeof(source));
+    // Template: a copy of Jill's block, zeros after her 0x1D0 bytes.
+    static uint8_t source[kCloneSize];
+    memset(source, 0, sizeof(source));
+    memcpy(source, reinterpret_cast<const void*>(addr::Player), kJillBlockSize);
     source[off::Type] = ghostType;
+    // The update loop only runs characters whose flags (+0x00) have bit 0 set
+    // and whose +0x47 has bit 7 clear. Jill normally has both already.
+    uint32_t jillFlags = Read<uint32_t>(addr::Player);
+    uint8_t  jill47    = Read<uint8_t>(addr::Player + 0x47);
+    *reinterpret_cast<uint32_t*>(source) |= 1;
+    source[0x47] &= 0x7F;
 
-    // Give the template Jill's model. The clone builds the body parts from the
-    // mesh at +0x14 (part count in the byte before it) and the skeleton header
-    // at +0x10C. Jill keeps her skeleton header at +0xE8 instead.
+    // The clone builds the body parts from the mesh at +0x14 (part count in the
+    // byte before it) and the skeleton header at +0x10C. Jill's mesh is already
+    // in the copy. Her +0x10C is 0 (she keeps her skeleton header at +0xE8), and
+    // the clone would read through that null pointer, so put the skeleton there.
     uint32_t jillMesh = Read<uint32_t>(addr::Player + 0x14);
     uint32_t jillSkel = Read<uint32_t>(addr::Player + 0xE8);
-    uint32_t zMesh = *reinterpret_cast<uint32_t*>(source + 0x14);
-    Log("[spawn] Template mesh 0x%08X (%u parts), skeleton 0x%08X\n",
-        zMesh, Read<uint8_t>(zMesh - 4), *reinterpret_cast<uint32_t*>(source + 0x10C));
-    Log("[spawn] Jill's    mesh 0x%08X (%u parts), skeleton 0x%08X\n",
-        jillMesh, Read<uint8_t>(jillMesh - 4), jillSkel);
-    if (!jillMesh || !jillSkel) { Log("[spawn] Jill's model pointers are null. Aborting.\n"); return; }
-    *reinterpret_cast<uint32_t*>(source + 0x14)  = jillMesh;
+    if (verbose)
+        Log("[spawn] Template = Jill's block: flags 0x%08X, +0x47 0x%02X, mesh 0x%08X (%u parts), "
+            "skeleton 0x%08X (her +0x10C 0x%08X)\n", jillFlags, jill47, jillMesh,
+            jillMesh ? Read<uint8_t>(jillMesh - 4) : 0, jillSkel, Read<uint32_t>(addr::Player + 0x10C));
+    if (!jillMesh || !jillSkel) { Log("[spawn] Jill's model pointers are null. Aborting.\n"); return false; }
     *reinterpret_cast<uint32_t*>(source + 0x10C) = jillSkel;
 
+    uintptr_t heapBefore = Read<uint32_t>(addr::RoomHeap);
     uintptr_t block = 0;
     __try {
         block = clone(reinterpret_cast<uintptr_t>(source));
-        if (!block) { Log("[spawn] Clone returned null.\n"); return; }
+        if (!block) { Log("[spawn] Clone returned null.\n"); return false; }
 
         // Mirror the game's own post-clone setup (from 0x0048B7C9).
         setupCollide(block + 0x160, 0, 0x012C0190, 0, block + off::X);
@@ -422,7 +466,7 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
     } __except (RecordException(GetExceptionInformation())) {
         Log("[spawn] CRASH during spawn: exception 0x%08X at 0x%08X\n",
             g_exCode, static_cast<unsigned>(g_exAddr));
-        return;
+        return false;
     }
 
     g_ghostBlock = block;
@@ -433,81 +477,121 @@ static void DoSpawnOnGameThread(uintptr_t enemy) {
         Log("[weld] Exception 0x%08X at 0x%08X during weld setup; the ghost will look unwelded.\n",
             g_exCode, static_cast<unsigned>(g_exAddr));
     }
-    DumpParts("jill ", addr::Player);
-    DumpParts("ghost", block);
+    if (verbose) {
+        DumpParts("jill ", addr::Player);
+        DumpParts("ghost", block);
+        DumpBlock("ghost", block, kCloneSize);
+    }
     InterlockedExchange(&g_mirrorPose, 1);
-    Log("[mirror] Ghost now copies Jill's facing and pose every frame (F7 to compare).\n");
-    Log("[spawn] Spawned ghost on game thread %lu at block 0x%08X (template 0x%08X)\n",
-        GetCurrentThreadId(), static_cast<unsigned>(block), static_cast<unsigned>(enemy));
+    Log("[spawn] Spawned ghost in R%X%02X on game thread %lu at block 0x%08X, list slot %d "
+        "(room heap 0x%08X -> 0x%08X)\n",
+        Read<int16_t>(addr::Stage) + 1, Read<int16_t>(addr::Room), GetCurrentThreadId(),
+        static_cast<unsigned>(block), used, static_cast<unsigned>(heapBefore),
+        Read<uint32_t>(addr::RoomHeap));
+    return true;
 }
 
-static void __cdecl SpawnWrapper(uintptr_t block) {
-    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
-    // Unwrap first, so this runs exactly once.
-    table[g_wrappedType] = g_wrappedOriginal;
-    if (InterlockedExchange(&g_spawnPending, 0)) DoSpawnOnGameThread(block);
-    reinterpret_cast<UpdateFn>(g_wrappedOriginal)(block);
+// Is the ghost in the current character list? Called on the game thread,
+// which is the thread that rebuilds the list, so the list can't change
+// while we read it. The type check catches a new room's character that
+// happens to be allocated at the old ghost's address.
+static bool GhostInList() {
+    uintptr_t ghost = g_ghostBlock;
+    if (!ghost) return false;
+    uintptr_t end = Read<uint32_t>(addr::CharListEnd);
+    for (uintptr_t a = addr::CharList; a < end && a < addr::CharList + kMaxSlots * 4; a += 4)
+        if (Read<uint32_t>(a) == ghost) return Read<uint8_t>(ghost + off::Type) == 0x00;
+    return false;
+}
+
+// ---- Game-thread hook ------------------------------------------------------
+// FrameHook replaces the game's 'call 0x00426730' at 0x0042B8EA, so the game
+// calls it once per gameplay frame on its own thread. It first does what the
+// original call did, then our work. MSVC's cdecl keeps ebx/esi/edi/ebp intact,
+// and the game reloads eax/ecx/edx after this call, so it's safe to swap in.
+static bool g_hookInstalled = false;
+
+// After a room change, wait this many gameplay frames (~1 s at the game's
+// 30 updates per second) before re-spawning, so the new room's own setup
+// has finished and its enemies get their list slots first.
+constexpr int kRespawnDelayFrames = 30;
+static int g_ghostMissingFrames = 0; // game thread only
+
+static void __cdecl FrameHook() {
+    reinterpret_cast<void(__cdecl*)()>(addr::FrameHookTarget)();
+    if (InterlockedIncrement(&g_hookFrames) == 1)
+        Log("[hook] Frame hook running on game thread %lu\n", GetCurrentThreadId());
+
+    if (g_spawnPending && InterlockedExchange(&g_spawnPending, 0)) {
+        if (DoSpawnOnGameThread(true)) {
+            InterlockedExchange(&g_ghostWanted, 1);
+            Log("[spawn] The ghost now follows you into every room.\n");
+        }
+        return;
+    }
+    if (!g_ghostWanted) return;
+    if (GhostInList()) { g_ghostMissingFrames = 0; return; }
+    if (++g_ghostMissingFrames < kRespawnDelayFrames) return;
+    g_ghostMissingFrames = 0;
+    g_ghostBlock = 0;
+    if (!DoSpawnOnGameThread(false)) {
+        // Don't retry every second if spawning fails; F10 tries again.
+        InterlockedExchange(&g_ghostWanted, 0);
+        Log("[spawn] Re-spawn failed. The ghost stays away until you press F10.\n");
+    }
+}
+
+// Points the 5-byte call at `site` (E8 + 4-byte offset from the next
+// instruction) at `to`, but only if it currently calls `from`. The call lies
+// inside one aligned 8-byte block, so a single locked 8-byte compare-exchange
+// swaps it: the game thread never sees a half-written offset.
+static bool RetargetCall(uintptr_t site, uintptr_t from, uintptr_t to) {
+    uintptr_t blockAddr = site & ~static_cast<uintptr_t>(7);
+    size_t at = site - blockAddr;
+    if (at + 5 > 8) { Log("[hook] Call at 0x%08X crosses an 8-byte boundary.\n", site); return false; }
+    auto p = reinterpret_cast<volatile LONG64*>(blockAddr);
+
+    LONG64 oldValue = *p;
+    uint8_t bytes[8];
+    memcpy(bytes, &oldValue, 8);
+    int32_t rel;
+    memcpy(&rel, bytes + at + 1, 4);
+    uintptr_t current = site + 5 + rel;
+    if (bytes[at] != 0xE8 || current != from) {
+        Log("[hook] 0x%08X is not 'call 0x%08X' (opcode 0x%02X, target 0x%08X). Not patching.\n",
+            static_cast<unsigned>(site), static_cast<unsigned>(from), bytes[at],
+            static_cast<unsigned>(current));
+        return false;
+    }
+    int32_t newRel = static_cast<int32_t>(to - (site + 5));
+    memcpy(bytes + at + 1, &newRel, 4);
+    LONG64 newValue;
+    memcpy(&newValue, bytes, 8);
+
+    DWORD protect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(blockAddr), 8, PAGE_EXECUTE_READWRITE, &protect)) {
+        Log("[hook] VirtualProtect failed (%lu).\n", GetLastError());
+        return false;
+    }
+    LONG64 seen = InterlockedCompareExchange64(p, newValue, oldValue);
+    VirtualProtect(reinterpret_cast<void*>(blockAddr), 8, protect, &protect);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(blockAddr), 8);
+    return seen == oldValue;
 }
 
 static void RequestSpawn() {
-    if (g_ghostBlock) {
-        // Is the old ghost still in the character list?
-        bool present = false;
-        uintptr_t endNow = Read<uint32_t>(addr::CharListEnd);
-        for (uintptr_t a = addr::CharList; a < endNow && a < addr::CharList + kMaxSlots * 4; a += 4)
-            if (Read<uint32_t>(a) == g_ghostBlock) { present = true; break; }
-        if (present) { Log("[spawn] Ghost already exists in this room.\n"); return; }
-        g_ghostBlock = 0; // room changed, the old ghost is gone
-    }
+    if (!g_hookInstalled) { Log("[spawn] The frame hook isn't installed (see the start of the log).\n"); return; }
+    if (g_ghostWanted) { Log("[spawn] The ghost is already on. It re-spawns by itself in each new room.\n"); return; }
     if (g_spawnPending) { Log("[spawn] Spawn already pending, waiting for the game.\n"); return; }
-
-    uintptr_t end   = Read<uint32_t>(addr::CharListEnd);
-    uintptr_t first = addr::CharList + kFirstEnemySlot * 4;
-    int count = (end >= first) ? static_cast<int>((end - first) / 4) : 0;
-    if (count <= 0) { Log("[spawn] No enemy in this room. Go to a room with a zombie.\n"); return; }
-    if (count >= kMaxSlots - kFirstEnemySlot - 1) { Log("[spawn] Character list full.\n"); return; }
-    if (count > 32) count = 32;
-
-    // Find an enemy the game is actively updating: alive and moving.
-    // Dormant enemies (e.g. zombies lying on the floor) never run their
-    // update function, so a trigger placed on them never fires.
-    uintptr_t blocks[32] = {};
-    Character before[32] = {};
-    for (int i = 0; i < count; ++i) {
-        blocks[i] = Read<uint32_t>(first + i * 4);
-        if (blocks[i]) ReadCharacter(blocks[i], before[i]);
-    }
-    Sleep(300);
-    int pick = -1;
-    for (int i = 0; i < count && pick < 0; ++i) {
-        Character now{};
-        if (!blocks[i] || !ReadCharacter(blocks[i], now)) continue;
-        bool moved = now.x != before[i].x || now.z != before[i].z;
-        if (now.health > 0 && moved) pick = i;
-    }
-    if (pick < 0) {
-        Log("[spawn] No moving enemy found. Get a zombie to walk toward you, then press F10.\n");
-        return;
-    }
 
     auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
     if (table[0] && table[0] != reinterpret_cast<uintptr_t>(&GhostUpdate)) {
         Log("[spawn] Type 0x00 already has an update function. Not spawning.\n");
         return;
     }
-    uintptr_t enemy = blocks[pick];
-    g_wrappedType = Read<uint8_t>(enemy + off::Type);
-    g_wrappedOriginal = table[g_wrappedType];
-    if (!g_wrappedOriginal || g_wrappedOriginal == reinterpret_cast<uintptr_t>(&SpawnWrapper)) {
-        Log("[spawn] Unexpected update function for type 0x%02X. Not spawning.\n", g_wrappedType);
-        return;
-    }
 
     InterlockedExchange(&g_spawnPending, 1);
-    table[g_wrappedType] = reinterpret_cast<uintptr_t>(&SpawnWrapper);
-    Log("[spawn] Spawn requested: slot %d (type 0x%02X, HP %d) is moving. Wrapped its update (0x%08X).\n",
-        kFirstEnemySlot + pick, g_wrappedType, Read<int16_t>(enemy + off::Health),
-        static_cast<unsigned>(g_wrappedOriginal));
+    Log("[spawn] Spawn requested. The ghost appears on the next gameplay frame.\n");
 }
 
 // F8: record memory 0xA58000-0xA64000 every 33 ms for 8 s into build\angle_rec.bin.
@@ -547,7 +631,12 @@ static DWORD WINAPI MainThread(LPVOID module) {
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
-    Log("F10 = spawn the ghost Player 2 (needs a moving zombie in the room). "
+    g_hookInstalled = RetargetCall(addr::FrameHookSite, addr::FrameHookTarget,
+                                   reinterpret_cast<uintptr_t>(&FrameHook));
+    Log(g_hookInstalled ? "[hook] Game-thread hook installed at 0x%08X.\n"
+                        : "[hook] Could not install the game-thread hook at 0x%08X. F10 won't work.\n",
+        static_cast<unsigned>(addr::FrameHookSite));
+    Log("F10 = spawn the ghost Player 2 (any room; it then follows you into every room). "
         "F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
 
     // Check the END key every 50 ms; print the state once per second.
@@ -572,9 +661,19 @@ static DWORD WINAPI MainThread(LPVOID module) {
 
     Log("Unloading...\n");
     if (g_vehHandle) RemoveVectoredExceptionHandler(g_vehHandle);
-    if (InterlockedExchange(&g_spawnPending, 0) && g_wrappedOriginal) {
-        reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_wrappedType] = g_wrappedOriginal;
-        Log("Removed pending spawn wrapper.\n");
+    InterlockedExchange(&g_spawnPending, 0);
+    InterlockedExchange(&g_ghostWanted, 0);
+    // If the game's call can't be restored, it still points into this DLL:
+    // freeing the DLL would make the next frame jump into unloaded memory.
+    bool safeToFree = true;
+    if (g_hookInstalled) {
+        if (RetargetCall(addr::FrameHookSite, reinterpret_cast<uintptr_t>(&FrameHook), addr::FrameHookTarget)) {
+            Log("Game-thread hook removed (original call restored).\n");
+        } else {
+            safeToFree = false;
+            Log("WARNING: could not restore the call at 0x%08X. The DLL stays loaded so the game keeps running.\n",
+                static_cast<unsigned>(addr::FrameHookSite));
+        }
     }
     InterlockedExchange(&g_mirrorPose, 0);
     if (g_ghostType >= 0) {
@@ -584,11 +683,14 @@ static DWORD WINAPI MainThread(LPVOID module) {
         // calls this entry next frame. Point it at a 'ret' in the game instead.
         reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable)[g_ghostType] = addr::GameRet;
         Log("Ghost update replaced with a no-op (ghost freezes until the room changes).\n");
-        Sleep(200); // let any in-progress call to our code finish before unloading
     }
-    if (g_log) fclose(g_log);
+    Sleep(200); // let any in-progress call to our code finish before unloading
+    FILE* log = g_log;
+    g_log = nullptr;
+    if (log) fclose(log);
     if (f) fclose(f);
     FreeConsole();
+    if (!safeToFree) ExitThread(0);
     FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
 }
 

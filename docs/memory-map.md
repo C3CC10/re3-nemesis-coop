@@ -88,9 +88,25 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 
 - `TypeUpdateTable` at `0x00A5E508`: one 4-byte function pointer per type byte, called as cdecl `void fn(block*)`. Type 0x00 (Jill's) has no entry.
 - Working recipe: from inside an enemy's update (game thread), clone a live enemy with `0x00458080`, set the copy's type to 0x00, put our own function in `TypeUpdateTable[0x00]`, then run the same post-clone setup the game does at `0x0048B7C9` (collision `0x00456DB0`, sub-object `0x0045C340`).
-- Calling the clone from another thread, or cloning Jill's block, crashes in the renderer (`0x0041FA00`).
+- Calling the clone from another thread, or cloning Jill's block, crashes in the renderer (`0x0041FA00`). ~~Cloning Jill's block crashes~~: cloning a *fixed copy* of it works (see below). The old crash had at least two causes in the copy: her +0x10C is 0 (the clone reads the skeleton header through it), and her block is only 0x1D0 bytes, so a 0x1FC copy picks up the character list.
 - Dormant enemies (e.g. zombies lying on the floor) don't run their update. Hook a moving one.
 - Never set a live type's table entry to 0. To disable, point it at a `ret` in game code (`0x004637A5`).
+
+### Spawning without an enemy (verified 2026-12-09, 13:28 clip)
+
+- **Game-thread hook:** the per-frame gameplay function `0x0042B0E0` does `call 0x00426730` at `0x0042B8EA` (bytes `E8 41 AE FF FF`), right before the character update loop. The callee only does `or [0x00A5C880], 0x04000000`. The DLL retargets that call's 4-byte offset to its own function, which calls `0x00426730` and then does its work. Swapped with one `InterlockedCompareExchange64` on the aligned 8 bytes at `0x0042B8E8`. Runs about **30 times per second** (the game's logic rate), in any room. It doesn't run while the game is paused or in menus.
+- **Template = copy of Jill's block:** 0x1D0 bytes from `0x00A5CBF4` (the character list starts right after it), zero-padded to 0x1FC, type 0x00, flags bit 0 set, +0x47 bit 7 clear, and **+0x10C = her skeleton header from +0xE8**. Then the usual clone + post-clone setup + WeldSetup. Result: a whole, welded Jill in a room with no enemies (R100), and again in R101.
+- The copy keeps some Jill-only pointers: +0x110/+0x114 point at Jill's block (Jill's own are self-pointers), and +0x180..+0x1B4 point to extra model data. No visible effect so far.
+- List slot 1 is a static block at `0x00A5CE70` (the bytes right after the list's end pointer). Unused list entries also hold `0x00A5CE70`. A ghost spawned in an empty room lands in slot 2.
+- The ghost disappears on a room change (the list is rebuilt). After F10 the DLL re-spawns it 30 gameplay frames (~1 s) after it goes missing from the list. **Verified 13:34:** R100 → R101, re-spawned by itself in list slot 2.
+- The frame hook doesn't run during the door animation (the frame counter stood still across the room change), so nothing of ours runs while the next room loads.
+
+### Per-character shadows
+
+- Block +0x160 → a 0x68-byte entry in the shadow table at `0x00A5D0F8` (50 entries; flag byte at entry +0x0E, 0 = free). `0x00456DB0` claims one (the post-clone "SetupCollision" call is really this): entry +0x14 = pointer to the block's position (+0x34), +0x04 = size (`0x012C0190`).
+- A second loop in `0x0042B0E0`, at `0x0042BAA0`, walks **all** list slots (Jill included) for active characters. It calls `0x00435580(block, parts, flags, &pos)`, which probably builds the part matrices, then `0x00457130(entry, floorY, facing, flags & 0x30)`. Its arguments are block +0x122 and +0x6E.
+- `0x00457130` sets entry +0x08 = X from the position pointer, **entry +0x0A = block +0x122**, entry +0x10 = facing. So **block +0x122 (int16) is the floor height under the character**, and the shadow is drawn at that height. The drawing loop is at `0x00457200`.
+- The ghost's shadow followed it in X/Z but stayed at the spawn height (13:28 clip), because nothing updates the ghost's +0x122. Fix, **verified (13:34/13:35 clips):** GhostUpdate copies Jill's +0x122 every frame; the ghost's shadow now stays under its feet on the R101 stairs and landings.
 
 ### Ghost part mirror test (2026-12-09)
 
@@ -143,7 +159,9 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
 | Main game loop | | |
 | Room load | `0x004684D0` | Builds `R???.rdt` from stage and room, using the hex table at `0x0051BD24`. |
 | Clone character | `0x00458080` | cdecl `block* Clone(block* source)`. Adds a copy of `source` to the next list slot, allocates from the room heap (`0x00A5C8A0`), copies 0x1FC bytes, sets up model data. Used by self-duplicating enemies. |
+| Gameplay frame | `0x0042B0E0` | Runs once per gameplay frame (~30/s). Contains the character update loop, Jill's update (edi = `0x00A5CBF4` from `0x0042B999`) and the matrix/shadow loop at `0x0042BAA0`. Our hook is the call at `0x0042B8EA`. |
 | Character update loop | `0x0042B908` | Each frame, walks list slots 1+ and calls `TypeUpdateTable[type](block)` for every character whose flags (block + 0) have bit 0 set and block + 0x47 bit 7 clear. |
+| Shadow update | `0x00457130` | cdecl `(entry, floorY, facing, flags)`. Copies a character's position, floor height (+0x122) and facing into its shadow entry. |
 | Damage applied | | |
 | Item pickup | | |
 | Door transition | | |
