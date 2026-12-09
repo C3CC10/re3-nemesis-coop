@@ -52,8 +52,8 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 
 | Value | Address / pointer path | Type | Notes |
 | --- | --- | --- | --- |
-| Current stage | | | |
-| Current room | | | |
+| Current stage | `0x00A61FA6` (`ResidentEvil3.exe+0x661FA6`) | 2 bytes, signed | 0-based. Room file's first digit is stage + 1. Found by reading the room loader at `0x4684D0`. |
+| Current room | `0x00A61FA8` (`ResidentEvil3.exe+0x661FA8`) | 2 bytes, signed | Written as 2 hex digits in the room file name. Stage 0 + room 0x09 = `R109.rdt`. |
 | Camera ID | | | |
 | Game timer | | | |
 | Random seed / RNG state | | | |
@@ -77,7 +77,7 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 | Function | Address | What it does |
 | --- | --- | --- |
 | Main game loop | | |
-| Room load | | |
+| Room load | `0x004684D0` | Builds `R???.rdt` from stage and room, using the hex table at `0x0051BD24`. |
 | Spawn character | | |
 | Enemy AI update | | |
 | Damage applied | | |

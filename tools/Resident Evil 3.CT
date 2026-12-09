@@ -23,10 +23,25 @@
     </CheatEntry>
     <CheatEntry>
       <ID>9</ID>
-      <Description>"No description"</Description>
+      <Description>"Y"</Description>
       <ShowAsSigned>0</ShowAsSigned>
       <VariableType>4 Bytes</VariableType>
       <Address>00A5CC2C</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>10</ID>
+      <Description>"Stage"</Description>
+      <ShowAsSigned>0</ShowAsSigned>
+      <VariableType>2 Bytes</VariableType>
+      <Address>00A61FA6</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>11</ID>
+      <Description>"Room"</Description>
+      <ShowAsHex>1</ShowAsHex>
+      <ShowAsSigned>0</ShowAsSigned>
+      <VariableType>2 Bytes</VariableType>
+      <Address>00A61FA8</Address>
     </CheatEntry>
   </CheatEntries>
   <UserdefinedSymbols/>
