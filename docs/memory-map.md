@@ -161,6 +161,14 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
 - The ghost also still has the zombie's skeleton pointer at block +0xE8 (`0x00675E7C`); Jill keeps hers there. Another leftover from the zombie clone.
 - Guess, not verified: welding is what glues neighboring parts' vertices together (the neck, the joints), which would explain why copying the whole slice attached the head and loose parts. If Jill's weld streams reference parts #21/#22, which only she has (spare hand, gun), the ghost would read memory past its 21-part array as a matrix. That would explain the stretch.
 
+### Weapon model (found 2026-12-10, from the ghost-gun work)
+
+- **Block +0x46 = weapon number** (1 byte). Jill with the handgun: 3. The weapon loader `0x00447EA0` (cdecl `(block, firstNewPart, fileSlot)`) builds the weapon file name from it (`+0x46 >> 4` and `& 0xF` as hex digits, +0x4A picks the costume letter), loads the file into `firstNewPart + 0x2F0` (it leaves room for 4 parts), adds the file's part count to block +0x08 (Jill: 21 -> 23), initializes the new parts (mesh +0x08 from the file's mesh table, 0x18 bytes per entry; link +0x6C = dummy matrix `0x0051C378`; index byte +0x84), uploads the weapon texture, and puts the file's first mesh (the hand holding the gun) on **part #4, the right hand** (`parts + 0x2F8`).
+- Then it calls `[0x00529CF0 + weapon*4](block)`. These per-weapon functions (`0x004526C0`, `0x00452750`, `0x004527E0`, `0x00452830`, `0x00452880`, `0x004528D0`; `0x00405EA0` = no gun part) all attach **part #22 (the gun)** to part #4: +0xA4 parent = part #4, +0x6C link = part #4 + 0x40, +0xA2 |= 0x0B, +0x00 = 0 or 1, a weapon-specific offset at +0x28/+0x2C/+0x30 (handgun, weapons 2/3/0x0D/0x11/0x12: (0, 150, 0)), some set +0x96 = 0xFF. Weapon 3 -> `0x00452830`.
+- Jill's part #21 holds the plain hand mesh (body mesh entry 4, `0x00714A04`) with the dummy link: apparently a spare for swapping back.
+- Part layout confirmed by the loader's init loop: +0x14 local MATRIX (9 shorts rotation, translation = the offset at +0x28..+0x33), +0x40 combined MATRIX (rotation at +0x40..+0x51, translation +0x54..+0x5F), +0x68 color `0x808080`.
+- The room heap (`0x00A5C8A0`) is a plain bump allocator: no limit checks anywhere it's written. A few functions read it without writing (`0x0043DF7D`, `0x0043E4C1`, ...), probably using the space after it as scratch.
+
 ### Other globals
 
 | Address | What |
@@ -194,3 +202,4 @@ Our own code, not the game's, but recorded here so the packet layout has one pla
 - Receiver drops packets with a bad size/magic/version, and older sequence numbers from the same session. A new session id resets the peer's state (their DLL restarted). A packet with our own session id is our echo (loopback test) and is shown 1500 units to the side.
 - Ghost rules (`lobby` branch, in milliseconds so they also run while our game is paused): shows the newest state; frozen if no state for 2 s (door/menu on the other PC, their heartbeats still arrive); hidden if no packets at all for 10 s, the peer is in another room, or only heartbeats for 60 s (title screen, long pause).
 - Verified: loopback (13:49 clip) and two PCs on a LAN (14:37 clip): ~30 packets/s each way, 0 dropped.
+- `ghost-gun` branch: the state packet's former `pad` byte (after the part count) is the **weapon number** (block +0x46). Same size and version, so an older build sends 0 there. The `Smooth:` status line counts frames by new partner states (see CLAUDE.md).
