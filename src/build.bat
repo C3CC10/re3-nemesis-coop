@@ -36,3 +36,37 @@ if errorlevel 1 (
     exit /b 1
 )
 echo BUILD OK: build\re3coop.dll
+
+rem The dsound.dll stand-in that loads re3coop.dll when the game starts.
+cl /nologo /O2 /LD /EHsc /W3 dsound_loader.cpp /Fo..\build\ /Fe..\build\dsound.dll /link /DEF:dsound_loader.def user32.lib
+if errorlevel 1 (
+    echo BUILD FAILED: dsound.dll
+    exit /b 1
+)
+echo BUILD OK: build\dsound.dll
+
+rem Install both into the game folder: RE3_DIR if set, else the GOG defaults.
+set "GAME_DIR="
+if defined RE3_DIR if exist "%RE3_DIR%\ResidentEvil3.exe" set "GAME_DIR=%RE3_DIR%"
+if not defined GAME_DIR if exist "%ProgramFiles(x86)%\GOG Galaxy\Games\Resident Evil 3\ResidentEvil3.exe" set "GAME_DIR=%ProgramFiles(x86)%\GOG Galaxy\Games\Resident Evil 3"
+if not defined GAME_DIR if exist "%ProgramFiles%\GOG Galaxy\Games\Resident Evil 3\ResidentEvil3.exe" set "GAME_DIR=%ProgramFiles%\GOG Galaxy\Games\Resident Evil 3"
+if not defined GAME_DIR goto nogame
+rem Don't overwrite a dsound.dll that isn't ours: if there's a dsound.dll but
+rem no re3coop.dll yet, some other mod or wrapper put it there.
+if exist "%GAME_DIR%\dsound.dll" if not exist "%GAME_DIR%\re3coop.dll" goto foreign
+copy /y ..\build\re3coop.dll "%GAME_DIR%\re3coop.dll" >nul 2>nul
+if errorlevel 1 goto locked
+copy /y ..\build\dsound.dll "%GAME_DIR%\dsound.dll" >nul 2>nul
+if errorlevel 1 goto locked
+echo INSTALLED into the game folder: %GAME_DIR%
+exit /b 0
+
+:nogame
+echo NOT INSTALLED: game folder not found. Set RE3_DIR to the folder with ResidentEvil3.exe.
+exit /b 0
+:foreign
+echo NOT INSTALLED: the game folder already has a dsound.dll that isn't ours. Leaving it alone.
+exit /b 0
+:locked
+echo INSTALL FAILED: could not copy into the game folder. Close the game first (it locks the DLLs).
+exit /b 1
