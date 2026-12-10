@@ -298,7 +298,11 @@ static void NetInit(HMODULE module) {
         fopen_s(&f, ini, "w");
         if (f) {
             fprintf(f,
-                "; re3coop network settings. Edit, then inject the DLL again.\n"
+                "; re3coop settings. Edit, then restart the game (or inject the DLL again).\n"
+                "[loader]\n"
+                "; 1 = dsound.dll in the game folder loads re3coop.dll when the game starts.\n"
+                "; 0 = off: the game runs normally (the files can stay).\n"
+                "enabled=1\n"
                 "[net]\n"
                 "; UDP port this PC listens on.\n"
                 "port=%d\n"
@@ -930,7 +934,49 @@ static void RecordRegion(HMODULE module) {
     Log("[F8] Done. Saved %s\n", path);
 }
 
+// One copy per game. With the dsound.dll loader, re3coop.dll already runs
+// from the game folder; a Cheat Engine inject of build\re3coop.dll would load
+// a second copy (a different path counts as a different DLL), whose hook and
+// UDP port would clash with the first. The mutex name includes the process id,
+// so it only covers this game.
+static HANDLE g_instanceMutex = nullptr;
+
+static bool ClaimInstance() {
+    char name[64];
+    sprintf_s(name, "Local\\re3coop_%lu", GetCurrentProcessId());
+    g_instanceMutex = CreateMutexA(nullptr, FALSE, name);
+    if (g_instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+        return false;
+    }
+    return true;
+}
+
+// True if the game-folder dsound.dll stand-in loaded us: then that
+// dsound.dll sits in the same folder as this DLL.
+static bool LoadedByDsoundLoader(HMODULE self) {
+    char me[MAX_PATH], ds[MAX_PATH];
+    HMODULE d = GetModuleHandleA("dsound.dll");
+    if (!d || !GetModuleFileNameA(self, me, MAX_PATH) || !GetModuleFileNameA(d, ds, MAX_PATH))
+        return false;
+    char* a = strrchr(me, '\\');
+    char* b = strrchr(ds, '\\');
+    if (!a || !b) return false;
+    *a = '\0';
+    *b = '\0';
+    return _stricmp(me, ds) == 0;
+}
+
 static DWORD WINAPI MainThread(LPVOID module) {
+    if (!ClaimInstance()) {
+        // Nothing is set up yet (no console, log or hook), so leave quietly.
+        MessageBoxA(nullptr,
+            "re3coop is already running in this game (dsound.dll loaded it at startup).\n"
+            "No need to inject it; this copy unloads again.",
+            "re3coop", MB_OK | MB_ICONINFORMATION);
+        FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+    }
     OpenLog(static_cast<HMODULE>(module));
     g_vehHandle = AddVectoredExceptionHandler(1, CrashReporter);
     AllocConsole();
@@ -939,6 +985,9 @@ static DWORD WINAPI MainThread(LPVOID module) {
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
+    Log(LoadedByDsoundLoader(static_cast<HMODULE>(module))
+            ? "Loaded by dsound.dll at game start.\n"
+            : "Injected (not loaded by the dsound.dll loader).\n");
     NetInit(static_cast<HMODULE>(module)); // before the hook, which uses the socket
     g_hookInstalled = RetargetCall(addr::FrameHookSite, addr::FrameHookTarget,
                                    reinterpret_cast<uintptr_t>(&FrameHook));
@@ -999,6 +1048,9 @@ static DWORD WINAPI MainThread(LPVOID module) {
     if (safeToFree) {
         NetShutdown();
         Log("Network closed.\n");
+        // Let a later inject load a fresh copy. (If the hook couldn't be
+        // removed, this copy stays loaded and keeps the mutex.)
+        if (g_instanceMutex) { CloseHandle(g_instanceMutex); g_instanceMutex = nullptr; }
     }
     FILE* log = g_log;
     g_log = nullptr;
