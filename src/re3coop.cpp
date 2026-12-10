@@ -228,11 +228,20 @@ static void MirrorJillPose(uintptr_t ghost) {
 #endif
 
 constexpr uint32_t kPacketMagic   = 0x4F433352; // bytes "R3CO"
-constexpr uint16_t kPacketVersion = 1;
+// 2: header with a kind byte; lobby packets. Version 1 builds can't talk to
+// this one (each side drops the other's packets and says so once).
+constexpr uint16_t kPacketVersion = 2;
+constexpr uint8_t  kKindState     = 0;    // gameplay: Jill's state, every frame
+constexpr uint8_t  kKindLobby     = 1;    // outside gameplay: heartbeat + ready flag
+constexpr uint8_t  kLobbyReady    = 0x01; // lobby flags
 constexpr int  kNetParts          = 24;   // Jill has 23 parts
 constexpr int  kPartPoseSize      = 0x14; // part +0x14..+0x27: local rotation
-constexpr LONG kPeerTimeoutFrames = 60;   // ~2 s without packets: freeze the ghost
-constexpr LONG kPeerGoneFrames    = 300;  // ~10 s without packets: hide the ghost
+// Ghost rules, in milliseconds (GetTickCount, so they also run while our own
+// game is paused):
+constexpr DWORD kPeerStaleMs   = 2000;  // no state for 2 s: freeze the ghost
+constexpr DWORD kPeerGoneMs    = 10000; // no packets at all for 10 s: other game closed, hide
+constexpr DWORD kPeerIdleMs    = 60000; // heartbeats but no gameplay for 60 s (title, long pause): hide
+constexpr DWORD kPartnerLostMs = 3000;  // lobby: partner counts as disconnected
 constexpr int  kDefaultPort       = 27300;
 // Our own packets coming back (loopback test) are shown this far to the
 // side, so the ghost doesn't stand inside Jill.
@@ -245,31 +254,49 @@ constexpr int32_t kLoopbackOffsetX = 1500;
 constexpr uint32_t kFlagHidden = 0x10;
 
 #pragma pack(push, 1)
-struct StatePacket {
+struct PacketHeader {
     uint32_t magic;          // kPacketMagic
     uint16_t version;        // kPacketVersion
-    uint8_t  partCount;      // valid entries in parts[]
-    uint8_t  reserved;
+    uint8_t  kind;           // kKindState or kKindLobby
+    uint8_t  flags;          // lobby: kLobbyReady
     uint32_t session;        // random per DLL load, tells our own echo apart
-    uint32_t seq;            // +1 per packet, to skip late (out of order) ones
+    uint32_t seq;            // +1 per packet of either kind, to skip late ones
+};
+struct StatePacket {
+    PacketHeader h;
+    uint8_t  partCount;      // valid entries in parts[]
+    uint8_t  pad;
     int16_t  stage, room;
     int32_t  x, y, z;        // block +0x34 / +0x38 / +0x3C
     int16_t  floor;          // block +0x122
     int16_t  angles[3];      // block +0x6C / +0x6E / +0x70
     uint8_t  parts[kNetParts][kPartPoseSize];
 };
+struct LobbyPacket {
+    PacketHeader h;
+};
 #pragma pack(pop)
 
 static SOCKET      g_sock = INVALID_SOCKET;
 static sockaddr_in g_peerAddr = {};
 static uint32_t    g_session = 0;
-static uint32_t    g_sendSeq = 0;
+static volatile LONG g_sendSeq = 0;
 static volatile LONG g_netSent = 0, g_netReceived = 0, g_netDropped = 0;
-// Newest packet from the peer. Written and read on the game thread only
-// (PrintState just peeks at it for the status line).
-static StatePacket g_peer = {};
-static bool        g_havePeer = false;
-static LONG        g_peerFrame = 0; // g_hookFrames when it arrived
+
+// The socket is used by two threads: the game thread during gameplay (frame
+// hook), and our main thread when the hook isn't running (title screen,
+// loading, doors, menus). This lock keeps them from overlapping. Everything
+// below about the peer is written while holding it.
+static CRITICAL_SECTION g_netLock;
+static uint32_t    g_peerSession = 0;
+static uint32_t    g_peerSeq = 0;
+static bool        g_peerKnown = false;     // any packet received
+static DWORD       g_peerSeenTick = 0;      // GetTickCount of the last packet, any kind
+static bool        g_peerInGame = false;    // their last packet was a state packet
+static uint8_t     g_peerLobbyFlags = 0;    // flags of their last lobby packet
+static StatePacket g_peer = {};             // their newest state packet
+static bool        g_havePeer = false;      // have a state packet (this session)
+static DWORD       g_peerStateTick = 0;     // GetTickCount when it arrived
 
 static bool NetReady() { return g_sock != INVALID_SOCKET; }
 
@@ -277,10 +304,14 @@ static bool NetReady() { return g_sock != INVALID_SOCKET; }
 // fields may be mid-update, which is fine for a display).
 static void PrintNetStatus() {
     if (!NetReady()) return;
+    DWORD ago = GetTickCount() - g_peerSeenTick;
     if (g_havePeer)
-        Log("Net: sent %ld, received %ld, dropped %ld | peer in R%X%02X, last packet %ld frames ago\n",
+        Log("Net: sent %ld, received %ld, dropped %ld | peer in R%X%02X%s, last packet %lu ms ago\n",
             g_netSent, g_netReceived, g_netDropped, g_peer.stage + 1, g_peer.room,
-            g_hookFrames - g_peerFrame);
+            g_peerInGame ? "" : " (not in gameplay right now)", ago);
+    else if (g_peerKnown)
+        Log("Net: sent %ld, received %ld, dropped %ld | partner connected, not in gameplay yet, last packet %lu ms ago\n",
+            g_netSent, g_netReceived, g_netDropped, ago);
     else
         Log("Net: sent %ld, received %ld, dropped %ld | nothing from the peer yet\n",
             g_netSent, g_netReceived, g_netDropped);
@@ -289,6 +320,7 @@ static void PrintNetStatus() {
 // Reads re3coop.ini (creates it with loopback defaults the first time),
 // opens a non-blocking UDP socket on the local port and sets the peer address.
 static void NetInit(HMODULE module) {
+    InitializeCriticalSection(&g_netLock);
     char ini[MAX_PATH];
     GetModuleFileNameA(module, ini, MAX_PATH);
     char* dot = strrchr(ini, '.');
@@ -365,21 +397,42 @@ static void NetInit(HMODULE module) {
         g_session, loopback ? " Loopback test: the ghost shows your own movement." : "");
 }
 
+// Called only once nothing can use the network any more (hook removed).
 static void NetShutdown() {
     if (g_sock == INVALID_SOCKET) return;
     SOCKET s = g_sock;
     g_sock = INVALID_SOCKET;
     closesocket(s);
     WSACleanup();
+    DeleteCriticalSection(&g_netLock);
+}
+
+static void FillHeader(PacketHeader& h, uint8_t kind, uint8_t flags) {
+    h.magic   = kPacketMagic;
+    h.version = kPacketVersion;
+    h.kind    = kind;
+    h.flags   = flags;
+    h.session = g_session;
+    h.seq     = static_cast<uint32_t>(InterlockedIncrement(&g_sendSeq));
+}
+
+static void SendPacket(const void* p, int size) {
+    int r = sendto(g_sock, static_cast<const char*>(p), size, 0,
+                   reinterpret_cast<const sockaddr*>(&g_peerAddr), sizeof(g_peerAddr));
+    if (r == size) InterlockedIncrement(&g_netSent);
+}
+
+// Main thread, outside gameplay: heartbeat with our ready flag.
+static void NetSendLobby(uint8_t flags) {
+    LobbyPacket p = {};
+    FillHeader(p.h, kKindLobby, flags);
+    SendPacket(&p, sizeof(p));
 }
 
 // Game thread: one packet with local Jill's current state.
 static void NetSendLocalState() {
     StatePacket p = {};
-    p.magic = kPacketMagic;
-    p.version = kPacketVersion;
-    p.session = g_session;
-    p.seq = ++g_sendSeq;
+    FillHeader(p.h, kKindState, 0);
     __try {
         uintptr_t jb = addr::Player;
         p.stage = Read<int16_t>(addr::Stage);
@@ -399,15 +452,14 @@ static void NetSendLocalState() {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return; // Jill's block unreadable this frame (shouldn't happen)
     }
-    int r = sendto(g_sock, reinterpret_cast<const char*>(&p), sizeof(p), 0,
-                   reinterpret_cast<const sockaddr*>(&g_peerAddr), sizeof(g_peerAddr));
-    if (r == sizeof(p)) InterlockedIncrement(&g_netSent);
+    SendPacket(&p, sizeof(p));
 }
 
-// Game thread: read every packet waiting in the socket, keep the newest.
+// Reads every packet waiting in the socket and keeps the newest state. Call
+// with g_netLock held (game thread in gameplay, main thread otherwise).
 static void NetReceive() {
     for (int i = 0; i < 64; ++i) {
-        StatePacket p;
+        StatePacket p; // the biggest kind; a lobby packet fills just the header
         sockaddr_in from = {};
         int fromLen = sizeof(from);
         int r = recvfrom(g_sock, reinterpret_cast<char*>(&p), sizeof(p), 0,
@@ -420,25 +472,52 @@ static void NetReceive() {
             if (!logged) { logged = true; Log("[net] recvfrom error %d.\n", e); }
             break;
         }
-        if (r != sizeof(p) || p.magic != kPacketMagic || p.version != kPacketVersion ||
-            p.partCount > kNetParts) {
-            InterlockedIncrement(&g_netDropped); // not ours, or another version of the DLL
+        char ip[32] = "?";
+        inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+        if (r < static_cast<int>(sizeof(PacketHeader)) || p.h.magic != kPacketMagic) {
+            InterlockedIncrement(&g_netDropped); // not ours
             continue;
         }
-        bool sameSender = g_havePeer && p.session == g_peer.session;
-        if (sameSender && static_cast<int32_t>(p.seq - g_peer.seq) <= 0) {
+        if (p.h.version != kPacketVersion) {
+            InterlockedIncrement(&g_netDropped);
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                Log("[net] %s sends packet version %u, this build uses %u: the two PCs run different "
+                    "re3coop builds. Update both (git pull + build, or copy the DLLs).\n",
+                    ip, p.h.version, kPacketVersion);
+            }
+            continue;
+        }
+        bool isState = p.h.kind == kKindState && r == sizeof(StatePacket) && p.partCount <= kNetParts;
+        bool isLobby = p.h.kind == kKindLobby && r == sizeof(LobbyPacket);
+        if (!isState && !isLobby) { InterlockedIncrement(&g_netDropped); continue; }
+
+        bool sameSender = g_peerKnown && p.h.session == g_peerSession;
+        if (sameSender && static_cast<int32_t>(p.h.seq - g_peerSeq) <= 0) {
             InterlockedIncrement(&g_netDropped); // older than what we have: arrived late
             continue;
         }
         if (!sameSender) {
-            char ip[32] = "?";
-            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
-            Log("[net] Receiving from %s:%u, session %08X%s\n", ip, ntohs(from.sin_port), p.session,
-                p.session == g_session ? " (our own packets: loopback test)" : "");
+            // A new session: the other game started (or restarted) its DLL.
+            // Its old state means nothing any more.
+            Log("[net] Receiving from %s:%u, session %08X%s\n", ip, ntohs(from.sin_port), p.h.session,
+                p.h.session == g_session ? " (our own packets: loopback test)" : "");
+            g_peerSession = p.h.session;
+            g_havePeer = false;
         }
-        g_peer = p;
-        g_havePeer = true;
-        g_peerFrame = g_hookFrames;
+        g_peerKnown = true;
+        g_peerSeq = p.h.seq;
+        g_peerSeenTick = GetTickCount();
+        if (isState) {
+            g_peer = p;
+            g_havePeer = true;
+            g_peerStateTick = g_peerSeenTick;
+            g_peerInGame = true;
+        } else {
+            g_peerLobbyFlags = p.h.flags;
+            g_peerInGame = false;
+        }
         InterlockedIncrement(&g_netReceived);
     }
 }
@@ -455,51 +534,62 @@ static void SetGhostHidden(uintptr_t ghost, bool hidden) {
 }
 
 // Ghost update with the network on:
-// - peer in our room, packets arriving: visible, shows the newest state;
-// - packets stopped for 2-10 s while the peer was in our room (a door
-//   animation or a menu on the other PC, where its hook doesn't run):
-//   visible, keeps its last pose;
-// - peer in another room, nothing received yet, or no packets for 10 s
-//   (the other game closed): hidden.
+// - peer in our room, state packets arriving: visible, shows the newest state;
+// - no state for 2 s while the peer was in our room (a door animation or a
+//   menu on the other PC, where its frame hook doesn't run): visible, frozen;
+// - hidden when: nothing received yet; the peer is in another room; no
+//   packets at all for 10 s (other game closed); or only heartbeats and no
+//   gameplay for 60 s (they're at the title screen or paused for long).
 // The hidden bit is set every frame, not only on a status change, because a
 // respawned ghost starts hidden (see DoSpawnOnGameThread).
 static void ApplyPeerState(uintptr_t ghost) {
-    enum { kShowing, kNoData, kOtherRoom, kGone, kStale };
+    // Take a consistent copy: our main thread may be receiving right now.
+    StatePacket peer;
+    EnterCriticalSection(&g_netLock);
+    bool  have      = g_havePeer;
+    DWORD seenTick  = g_peerSeenTick;
+    DWORD stateTick = g_peerStateTick;
+    peer = g_peer;
+    LeaveCriticalSection(&g_netLock);
+
+    enum { kShowing, kNoData, kGone, kOtherRoom, kIdle, kStale };
     static int lastStatus = -1;
+    DWORD now = GetTickCount();
     int status = kShowing;
-    LONG age = g_hookFrames - g_peerFrame;
-    if (!g_havePeer) status = kNoData;
-    else if (g_peer.stage != Read<int16_t>(addr::Stage) || g_peer.room != Read<int16_t>(addr::Room))
+    if (!have) status = kNoData;
+    else if (now - seenTick > kPeerGoneMs) status = kGone;
+    else if (peer.stage != Read<int16_t>(addr::Stage) || peer.room != Read<int16_t>(addr::Room))
         status = kOtherRoom;
-    else if (age > kPeerGoneFrames) status = kGone;
-    else if (age > kPeerTimeoutFrames) status = kStale;
+    else if (now - stateTick > kPeerIdleMs) status = kIdle;
+    else if (now - stateTick > kPeerStaleMs) status = kStale;
     if (status != lastStatus) {
         lastStatus = status;
         switch (status) {
         case kShowing:   Log("[net] Ghost shows the peer.\n"); break;
-        case kNoData:    Log("[net] Ghost hidden: nothing received yet.\n"); break;
-        case kOtherRoom: Log("[net] Ghost hidden: the peer is in R%X%02X.\n", g_peer.stage + 1, g_peer.room); break;
-        case kGone:      Log("[net] Ghost hidden: no packets for %ld frames (other game closed?).\n", kPeerGoneFrames); break;
-        case kStale:     Log("[net] Ghost frozen: no packets for %ld frames (door or menu on the other PC?).\n", kPeerTimeoutFrames); break;
+        case kNoData:    Log("[net] Ghost hidden: no gameplay data from the peer yet.\n"); break;
+        case kGone:      Log("[net] Ghost hidden: no packets for %lu s (other game closed?).\n", kPeerGoneMs / 1000); break;
+        case kOtherRoom: Log("[net] Ghost hidden: the peer is in R%X%02X.\n", peer.stage + 1, peer.room); break;
+        case kIdle:      Log("[net] Ghost hidden: the peer has been out of gameplay for %lu s (title screen or paused).\n", kPeerIdleMs / 1000); break;
+        case kStale:     Log("[net] Ghost frozen: the peer is in a door, menu or pause.\n"); break;
         }
     }
-    SetGhostHidden(ghost, status == kNoData || status == kOtherRoom || status == kGone);
+    SetGhostHidden(ghost, status != kShowing && status != kStale);
     if (status != kShowing) return;
 
     __try {
-        int32_t dx = (g_peer.session == g_session) ? kLoopbackOffsetX : 0;
-        *reinterpret_cast<volatile int32_t*>(ghost + off::X) = g_peer.x + dx;
-        *reinterpret_cast<volatile int32_t*>(ghost + off::Y) = g_peer.y;
-        *reinterpret_cast<volatile int32_t*>(ghost + off::Z) = g_peer.z;
-        *reinterpret_cast<volatile int16_t*>(ghost + off::Floor) = g_peer.floor;
+        int32_t dx = (peer.h.session == g_session) ? kLoopbackOffsetX : 0;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::X) = peer.x + dx;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::Y) = peer.y;
+        *reinterpret_cast<volatile int32_t*>(ghost + off::Z) = peer.z;
+        *reinterpret_cast<volatile int16_t*>(ghost + off::Floor) = peer.floor;
         for (int k = 0; k < 3; ++k)
-            *reinterpret_cast<volatile int16_t*>(ghost + 0x6C + k * 2) = g_peer.angles[k];
+            *reinterpret_cast<volatile int16_t*>(ghost + 0x6C + k * 2) = peer.angles[k];
         uintptr_t gp = Read<uint32_t>(ghost + 0x108);
         unsigned  gc = Read<uint8_t>(ghost + 0x08);
         if (!gp || gc > 32) return;
-        unsigned n = g_peer.partCount < gc ? g_peer.partCount : gc;
+        unsigned n = peer.partCount < gc ? peer.partCount : gc;
         for (unsigned i = 0; i < n; ++i)
-            memcpy(reinterpret_cast<void*>(gp + i * 0xBC + 0x14), g_peer.parts[i], kPartPoseSize);
+            memcpy(reinterpret_cast<void*>(gp + i * 0xBC + 0x14), peer.parts[i], kPartPoseSize);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool logged = false;
         if (!logged) { logged = true; Log("[net] Exception while applying the peer's state.\n"); }
@@ -824,13 +914,52 @@ static bool g_hookInstalled = false;
 constexpr int kRespawnDelayFrames = 30;
 static int g_ghostMissingFrames = 0; // game thread only
 
+// Gameplay frames since the hook last resumed after a pause. Doors, menus and
+// loading screens all stop the hook, so this tells us how long the current
+// room has been running. Game thread only.
+static DWORD g_lastHookTick = 0;
+static int   g_runFrames = 0;
+// With the network on, the ghost spawns by itself the first time the
+// partner's state says they're in our room (once per DLL load; F10 is still
+// the manual way).
+static bool  g_autoSpawnDone = false;
+
+static bool GhostUpdateSlotFree() {
+    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
+    return !table[0] || table[0] == reinterpret_cast<uintptr_t>(&GhostUpdate);
+}
+
 static void __cdecl FrameHook() {
     reinterpret_cast<void(__cdecl*)()>(addr::FrameHookTarget)();
     if (InterlockedIncrement(&g_hookFrames) == 1)
         Log("[hook] Frame hook running on game thread %lu\n", GetCurrentThreadId());
+    DWORD now = GetTickCount();
+    if (now - g_lastHookTick > 500) g_runFrames = 0; // the hook was paused
+    g_lastHookTick = now;
+    ++g_runFrames;
+
+    bool peerHere = false;
     if (NetReady()) {
+        EnterCriticalSection(&g_netLock);
         NetReceive();
         NetSendLocalState();
+        peerHere = g_havePeer && now - g_peerStateTick < kPeerStaleMs &&
+                   g_peer.stage == Read<int16_t>(addr::Stage) && g_peer.room == Read<int16_t>(addr::Room);
+        LeaveCriticalSection(&g_netLock);
+    }
+
+    // Auto-spawn: the partner is in our room and the room has run for ~1 s.
+    if (!g_autoSpawnDone && peerHere && !g_ghostWanted && !g_spawnPending &&
+        g_runFrames >= kRespawnDelayFrames) {
+        g_autoSpawnDone = true;
+        if (!GhostUpdateSlotFree()) {
+            Log("[spawn] Partner is here, but type 0x00 already has an update function. Not spawning.\n");
+        } else if (DoSpawnOnGameThread(true)) {
+            InterlockedExchange(&g_ghostWanted, 1);
+            Log("[spawn] Your partner is in this room: ghost spawned automatically. It comes along into "
+                "every room you enter and shows only while they're in yours.\n");
+        }
+        return;
     }
 
     if (g_spawnPending && InterlockedExchange(&g_spawnPending, 0)) {
@@ -896,8 +1025,7 @@ static void RequestSpawn() {
     if (g_ghostWanted) { Log("[spawn] The ghost is already on. It re-spawns by itself in each new room.\n"); return; }
     if (g_spawnPending) { Log("[spawn] Spawn already pending, waiting for the game.\n"); return; }
 
-    auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
-    if (table[0] && table[0] != reinterpret_cast<uintptr_t>(&GhostUpdate)) {
+    if (!GhostUpdateSlotFree()) {
         Log("[spawn] Type 0x00 already has an update function. Not spawning.\n");
         return;
     }
@@ -968,6 +1096,109 @@ static bool LoadedByDsoundLoader(HMODULE self) {
     return _stricmp(me, ds) == 0;
 }
 
+// ---- Lobby (main thread) ---------------------------------------------------
+// Outside gameplay the frame hook doesn't run, so the main thread does the
+// networking: every 50 ms it reads packets and sends a lobby packet (a
+// heartbeat with our flags). F9 = ready. When both PCs are ready, both count
+// down 3-2-1-GO with beeps, and on GO both players press New Game (or load
+// the same save). Each PC starts its countdown when it sees both flags, so
+// the two are apart by about one packet trip plus one 50 ms tick.
+constexpr uint8_t kLobbyGoing = 0x02;   // lobby flag: our countdown runs, or GO was < 3 s ago
+static bool  g_ready = false;
+static DWORD g_countdownStart = 0;      // GetTickCount when it started; 0 = none
+static int   g_countdownShown = -1;
+static DWORD g_goTick = 0;              // GetTickCount of our last GO; 0 = none
+
+static void SetTitle(const char* text) {
+    static char last[128] = "";
+    if (strcmp(last, text) == 0) return;
+    strcpy_s(last, text);
+    char full[192];
+    sprintf_s(full, "RE3 Co-op - %s (END to unload)", text);
+    SetConsoleTitleA(full);
+}
+
+static void LobbyTick(bool inGameplay, bool f9Pressed) {
+    if (!NetReady()) return;
+    DWORD now = GetTickCount();
+
+    if (f9Pressed) {
+        if (inGameplay) {
+            Log("[lobby] F9 is for the title screen: ready-up before New Game.\n");
+        } else {
+            g_ready = !g_ready;
+            if (!g_ready && g_countdownStart) { g_countdownStart = 0; Log("[lobby] Countdown cancelled.\n"); }
+            Log(g_ready ? "[lobby] You're READY. Waiting for your partner (F9 again = not ready).\n"
+                        : "[lobby] Not ready.\n");
+        }
+    }
+    if (inGameplay) { g_ready = false; g_countdownStart = 0; }
+
+    bool going = g_countdownStart != 0 || (g_goTick && now - g_goTick < 3000);
+    // Network only while the game thread isn't doing it. TryEnter: if the
+    // game thread just resumed and holds the lock, skip this tick.
+    if (!inGameplay && TryEnterCriticalSection(&g_netLock)) {
+        NetReceive();
+        NetSendLobby(static_cast<uint8_t>((g_ready ? kLobbyReady : 0) | (going ? kLobbyGoing : 0)));
+        LeaveCriticalSection(&g_netLock);
+    }
+
+    bool connected = g_peerKnown && now - g_peerSeenTick < kPartnerLostMs;
+    bool peerLobby = connected && !g_peerInGame;
+    bool peerReady = peerLobby && (g_peerLobbyFlags & kLobbyReady);
+    bool peerGoing = peerLobby && (g_peerLobbyFlags & kLobbyGoing);
+
+    static bool wasConnected = false, wasPeerReady = false;
+    if (connected != wasConnected) {
+        wasConnected = connected;
+        if (connected) Log("[lobby] Partner connected.%s\n", inGameplay ? "" : " Press F9 when you're both ready.");
+        else           Log("[lobby] Partner lost: nothing received for %lu s.\n", kPartnerLostMs / 1000);
+    }
+    if (peerReady != wasPeerReady && !inGameplay) {
+        wasPeerReady = peerReady;
+        Log(peerReady ? "[lobby] Partner is READY.\n" : "[lobby] Partner is not ready.\n");
+    }
+
+    if (!inGameplay && g_ready && peerReady && !g_countdownStart) {
+        g_countdownStart = now ? now : 1;
+        g_countdownShown = -1;
+        Log("[lobby] Both ready! New Game on GO.\n");
+    }
+    // The partner may reach GO a moment before us and drop its ready flag;
+    // its "going" flag keeps our countdown alive through that.
+    if (g_countdownStart && !peerReady && !peerGoing) {
+        g_countdownStart = 0;
+        Log("[lobby] Countdown cancelled: your partner isn't ready any more (or disconnected).\n");
+    }
+    if (g_countdownStart) {
+        int step = static_cast<int>((now - g_countdownStart) / 1000); // 0,1,2 = 3,2,1; 3 = GO
+        if (step != g_countdownShown) {
+            g_countdownShown = step;
+            if (step < 3) {
+                Log("[lobby] %d...\n", 3 - step);
+                Beep(880, 120);
+            } else {
+                Log("[lobby] GO! Press New Game now (or Load Game and pick the same save).\n");
+                g_ready = false;
+                g_countdownStart = 0;
+                g_goTick = now ? now : 1;
+                Beep(1320, 400);
+            }
+        }
+    }
+
+    // The console title shows the lobby state, also in the taskbar.
+    char title[64];
+    if (inGameplay)                               strcpy_s(title, g_ghostWanted ? "in game, ghost on" : "in game");
+    else if (g_countdownStart)                    sprintf_s(title, "%d...", 3 - (g_countdownShown < 0 ? 0 : g_countdownShown));
+    else if (g_goTick && now - g_goTick < 10000)  strcpy_s(title, "GO! Press New Game");
+    else if (!connected)                          strcpy_s(title, "waiting for partner");
+    else if (g_ready)                             strcpy_s(title, "READY, waiting for partner's F9");
+    else if (peerReady)                           strcpy_s(title, "partner is READY: press F9");
+    else                                          strcpy_s(title, "partner connected: F9 = ready");
+    SetTitle(title);
+}
+
 static DWORD WINAPI MainThread(LPVOID module) {
     if (!ClaimInstance()) {
         // Nothing is set up yet (no console, log or hook), so leave quietly.
@@ -982,6 +1213,19 @@ static DWORD WINAPI MainThread(LPVOID module) {
     AllocConsole();
     FILE* f = nullptr;
     freopen_s(&f, "CONOUT$", "w", stdout);
+    // A click into a console with QuickEdit on ("select text") makes every
+    // write to it wait until you press a key. The game thread writes to it
+    // too, and the main thread can hold the network lock while it writes, so
+    // one stray click could freeze the game. Turn QuickEdit off; everything
+    // is in re3coop.log anyway.
+    HANDLE conIn = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+    if (conIn != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(conIn, &mode))
+            SetConsoleMode(conIn, (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+        CloseHandle(conIn);
+    }
     SetConsoleTitleA("RE3 Co-op - state reader (END to unload)");
     Log("re3coop loaded. Printing game state every second. Press END to unload.\n");
     Log("Do NOT close this window with the X - that closes the game too.\n");
@@ -994,12 +1238,24 @@ static DWORD WINAPI MainThread(LPVOID module) {
     Log(g_hookInstalled ? "[hook] Game-thread hook installed at 0x%08X.\n"
                         : "[hook] Could not install the game-thread hook at 0x%08X. F10 won't work.\n",
         static_cast<unsigned>(addr::FrameHookSite));
-    Log("F10 = spawn the ghost Player 2 (any room; it comes along into every room, visible while the peer is in yours). "
-        "F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
+    Log("F9 = ready (lobby, at the title screen: both ready -> countdown -> New Game on GO). "
+        "The ghost spawns by itself when your partner is in your room.\n"
+        "F10 = spawn the ghost by hand. F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
 
-    // Check the END key every 50 ms; print the state once per second.
+    // Check the keys every 50 ms; print the state once per second.
     int tick = 0;
+    LONG  lastFrames = 0;
+    DWORD lastFrameTick = 0;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
+        // In gameplay = the frame hook ran in the last half second.
+        LONG  frames = g_hookFrames;
+        DWORD nowTick = GetTickCount();
+        if (frames != lastFrames) { lastFrames = frames; lastFrameTick = nowTick; }
+        bool inGameplay = frames > 0 && nowTick - lastFrameTick < 500;
+        static bool f9WasDown = false;
+        bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        LobbyTick(inGameplay, f9Down && !f9WasDown);
+        f9WasDown = f9Down;
         static bool f10WasDown = false;
         bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (f10Down && !f10WasDown) RequestSpawn();
