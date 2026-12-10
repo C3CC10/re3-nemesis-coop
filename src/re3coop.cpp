@@ -1156,7 +1156,9 @@ static void LobbyTick(bool inGameplay, bool f9Pressed) {
     }
     if (peerReady != wasPeerReady && !inGameplay) {
         wasPeerReady = peerReady;
-        Log(peerReady ? "[lobby] Partner is READY.\n" : "[lobby] Partner is not ready.\n");
+        // Dropping ready at GO isn't news: their "going" flag is still set.
+        if (peerReady)       Log("[lobby] Partner is READY.\n");
+        else if (!peerGoing) Log("[lobby] Partner is not ready.\n");
     }
 
     if (!inGameplay && g_ready && peerReady && !g_countdownStart) {
