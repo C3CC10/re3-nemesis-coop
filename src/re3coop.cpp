@@ -265,7 +265,7 @@ struct PacketHeader {
 struct StatePacket {
     PacketHeader h;
     uint8_t  partCount;      // valid entries in parts[]
-    uint8_t  pad;
+    uint8_t  weapon;         // block +0x46, the equipped weapon (0 from builds before ghost-gun)
     int16_t  stage, room;
     int32_t  x, y, z;        // block +0x34 / +0x38 / +0x3C
     int16_t  floor;          // block +0x122
@@ -282,6 +282,14 @@ static sockaddr_in g_peerAddr = {};
 static uint32_t    g_session = 0;
 static volatile LONG g_sendSeq = 0;
 static volatile LONG g_netSent = 0, g_netReceived = 0, g_netDropped = 0;
+// Smoothness, measured before writing any smoothing: for each of our gameplay
+// frames, how many new partner states arrived since the frame before. Both
+// games run at 30 frames a second, so ideally every frame gets exactly 1. A
+// frame with 0 followed by one with 2 is a late packet: the ghost stands still
+// for a frame, then jumps. Pauses (doors, menus) aren't counted.
+static volatile LONG g_framesByNew[4] = {}; // frames with 0 / 1 / 2 / 3+ new states
+static volatile LONG g_longestWait = 0;     // most frames in a row with none
+static int g_statesSinceFrame = 0;          // under g_netLock
 
 // The socket is used by two threads: the game thread during gameplay (frame
 // hook), and our main thread when the hook isn't running (title screen,
@@ -315,6 +323,12 @@ static void PrintNetStatus() {
     else
         Log("Net: sent %ld, received %ld, dropped %ld | nothing from the peer yet\n",
             g_netSent, g_netReceived, g_netDropped);
+    LONG f0 = InterlockedExchange(&g_framesByNew[0], 0), f1 = InterlockedExchange(&g_framesByNew[1], 0);
+    LONG f2 = InterlockedExchange(&g_framesByNew[2], 0), f3 = InterlockedExchange(&g_framesByNew[3], 0);
+    LONG wait = InterlockedExchange(&g_longestWait, 0);
+    if (f0 + f1 + f2 + f3)
+        Log("Smooth: frames with 0/1/2/3+ new partner states: %ld/%ld/%ld/%ld, longest wait %ld frame%s\n",
+            f0, f1, f2, f3, wait, wait == 1 ? "" : "s");
 }
 
 // Reads re3coop.ini (creates it with loopback defaults the first time),
@@ -441,6 +455,7 @@ static void NetSendLocalState() {
         p.y = Read<int32_t>(jb + off::Y);
         p.z = Read<int32_t>(jb + off::Z);
         p.floor = Read<int16_t>(jb + off::Floor);
+        p.weapon = Read<uint8_t>(jb + 0x46);
         for (int k = 0; k < 3; ++k) p.angles[k] = Read<int16_t>(jb + 0x6C + k * 2);
         uintptr_t parts = Read<uint32_t>(jb + 0x108);
         unsigned  n     = Read<uint8_t>(jb + 0x08);
@@ -512,6 +527,7 @@ static void NetReceive() {
         if (isState) {
             g_peer = p;
             g_havePeer = true;
+            ++g_statesSinceFrame;
             g_peerStateTick = g_peerSeenTick;
             g_peerInGame = true;
         } else {
@@ -519,6 +535,80 @@ static void NetReceive() {
             g_peerInGame = false;
         }
         InterlockedIncrement(&g_netReceived);
+    }
+}
+
+// ---- The ghost's gun ---------------------------------------------------------
+// How the game arms Jill (weapon loader 0x00447EA0): it loads the file for her
+// weapon number (block +0x46), appends the file's parts to her body (21 parts
+// -> 23 with a handgun), and puts the file's first mesh, a hand holding the
+// gun, on part 4, her right hand. Then a per-weapon function from the table at
+// 0x00529CF0 hangs part 22, the gun, off part 4 with a weapon-specific offset.
+// The ghost is built from her body mesh alone: 21 parts and an empty hand.
+// We copy her weapon parts onto it. Only her weapon's model is loaded, so the
+// ghost holds it only while the partner has the same weapon equipped, and
+// keeps a bare hand otherwise (a wrong gun would be more misleading).
+constexpr unsigned kHandPart       = 4;
+constexpr unsigned kMaxWeaponParts = 4; // the loader leaves room for 4 parts
+static unsigned g_ghostBaseParts  = 0; // parts the clone built (21); game thread
+static unsigned g_ghostSpareParts = 0; // part slots reserved after those
+static int      g_gunLogged       = -1; // what the last [gun] line said; -1 at spawn
+
+// Game thread, every frame, whatever the ghost's status: when we change
+// weapons, the game loads the new model over the old one, so the ghost's
+// copied mesh pointers must follow before its next draw. `quiet` skips the
+// log line (used while the ghost is hidden).
+static void SyncGhostWeapon(uintptr_t ghost, uint8_t partnerWeapon, bool quiet = false) {
+    __try {
+        uintptr_t jb = addr::Player;
+        uintptr_t jp = Read<uint32_t>(jb + 0x108), gp = Read<uint32_t>(ghost + 0x108);
+        unsigned  jc = Read<uint8_t>(jb + 0x08);
+        unsigned  base = g_ghostBaseParts;
+        if (!jp || !gp || base <= kHandPart || jc > 32) return;
+        uintptr_t gMesh = Read<uint32_t>(ghost + 0x14);
+        uint8_t   ours  = Read<uint8_t>(jb + 0x46);
+        bool sameBody = Read<uint32_t>(jb + 0x14) == gMesh;
+        bool gun = sameBody && partnerWeapon == ours && jc > base && jc - base <= g_ghostSpareParts;
+        if (gun) {
+            // Her weapon parts, with pointers into her parts or block moved
+            // over to the ghost's (the gun's parent is part 4 and its link is
+            // part 4's matrix, both inside her parts array).
+            const uintptr_t jEnd = jp + jc * 0xBC, bEnd = jb + (addr::CharList - addr::Player);
+            for (unsigned i = base; i < jc; ++i) {
+                for (unsigned k = 0; k < 0xBC; k += 4) {
+                    uint32_t v = Read<uint32_t>(jp + i * 0xBC + k);
+                    if (v >= jp && v < jEnd)      v = static_cast<uint32_t>(v - jp + gp);
+                    else if (v >= jb && v < bEnd) v = static_cast<uint32_t>(v - jb + ghost);
+                    *reinterpret_cast<volatile uint32_t*>(gp + i * 0xBC + k) = v;
+                }
+            }
+            *reinterpret_cast<volatile uint32_t*>(gp + kHandPart * 0xBC + 0x08) =
+                Read<uint32_t>(jp + kHandPart * 0xBC + 0x08);
+            *reinterpret_cast<volatile uint8_t*>(ghost + 0x08) = static_cast<uint8_t>(jc);
+        } else {
+            // Bare hand: entry 4 of the body's mesh table (0x18 bytes each),
+            // which is what the clone put on part 4.
+            *reinterpret_cast<volatile uint32_t*>(gp + kHandPart * 0xBC + 0x08) =
+                static_cast<uint32_t>(gMesh + kHandPart * 0x18);
+            *reinterpret_cast<volatile uint8_t*>(ghost + 0x08) = static_cast<uint8_t>(base);
+        }
+        int shown = gun ? 1000 + ours : partnerWeapon;
+        if (!quiet && shown != g_gunLogged) {
+            g_gunLogged = shown;
+            if (gun)
+                Log("[gun] Ghost holds weapon %u (%u parts, like Jill).\n", ours, jc);
+            else if (!sameBody)
+                Log("[gun] Ghost has a bare hand: its body model isn't Jill's current one.\n");
+            else if (partnerWeapon != ours)
+                Log("[gun] Ghost has a bare hand: partner's weapon is %u, yours is %u, and only "
+                    "yours is loaded.\n", partnerWeapon, ours);
+            else
+                Log("[gun] Ghost has a bare hand: Jill has %u parts, the ghost has room for %u.\n",
+                    jc, base + g_ghostSpareParts);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool logged = false;
+        if (!logged) { logged = true; Log("[gun] Exception while copying the weapon parts.\n"); }
     }
 }
 
@@ -573,7 +663,9 @@ static void ApplyPeerState(uintptr_t ghost) {
         case kStale:     Log("[net] Ghost frozen: the peer is in a door, menu or pause.\n"); break;
         }
     }
-    SetGhostHidden(ghost, status != kShowing && status != kStale);
+    bool visible = status == kShowing || status == kStale;
+    SetGhostHidden(ghost, !visible);
+    SyncGhostWeapon(ghost, peer.weapon, !visible); // may change the part count
     if (status != kShowing) return;
 
     __try {
@@ -682,6 +774,7 @@ static void __cdecl GhostUpdate(uintptr_t block) {
     // Jill's update keeps her floor height current; nothing does it for the
     // ghost, so without this its shadow stays at the height where it spawned.
     *reinterpret_cast<volatile int16_t*>(block + off::Floor) = Read<int16_t>(addr::Player + off::Floor);
+    SyncGhostWeapon(block, Read<uint8_t>(addr::Player + 0x46)); // Jill's own weapon
     if (g_mirrorPose) MirrorJillPose(block);
 }
 
@@ -860,6 +953,25 @@ static bool DoSpawnOnGameThread(bool verbose) {
         w8 (sub + 0x01, 0);
         w8 (sub + 0x02, 2);
         registerSub(sub, 0);
+
+        // Room for weapon parts (SyncGhostWeapon). The room heap is a plain
+        // bump allocator and the clone just put our parts at its end, so we
+        // take the next few part slots the same way. Unused slots stay zero;
+        // the game only looks at the first +0x08 parts.
+        unsigned base = Read<uint8_t>(block + 0x08);
+        uintptr_t heap = Read<uint32_t>(addr::RoomHeap);
+        g_ghostBaseParts = base;
+        g_ghostSpareParts = 0;
+        g_gunLogged = -1;
+        if (heap == parts + base * 0xBC) {
+            memset(reinterpret_cast<void*>(heap), 0, kMaxWeaponParts * 0xBC);
+            w32(addr::RoomHeap, static_cast<uint32_t>(heap + kMaxWeaponParts * 0xBC));
+            g_ghostSpareParts = kMaxWeaponParts;
+        } else {
+            Log("[gun] The room heap (0x%08X) isn't right after the ghost's parts (0x%08X); "
+                "no room for a gun.\n", static_cast<unsigned>(heap),
+                static_cast<unsigned>(parts + base * 0xBC));
+        }
     } __except (RecordException(GetExceptionInformation())) {
         Log("[spawn] CRASH during spawn: exception 0x%08X at 0x%08X\n",
             g_exCode, static_cast<unsigned>(g_exAddr));
@@ -924,6 +1036,23 @@ static int   g_runFrames = 0;
 // the manual way).
 static bool  g_autoSpawnDone = false;
 
+// Game thread, with g_netLock held, once per gameplay frame after NetReceive.
+static int g_emptyRun = 0; // frames in a row without a new state
+static void CountNewStates() {
+    int n = g_statesSinceFrame;
+    g_statesSinceFrame = 0;
+    // First frame after a pause: whatever piled up meanwhile isn't jitter.
+    if (g_runFrames <= 1) { g_emptyRun = 0; return; }
+    if (n == 0) { ++g_emptyRun; return; }
+    // A wait of half a second or more is the partner pausing, not the network.
+    if (g_emptyRun > 0 && g_emptyRun < 15) {
+        InterlockedExchangeAdd(&g_framesByNew[0], g_emptyRun);
+        if (g_emptyRun > g_longestWait) InterlockedExchange(&g_longestWait, g_emptyRun);
+    }
+    g_emptyRun = 0;
+    InterlockedIncrement(&g_framesByNew[n < 3 ? n : 3]);
+}
+
 static bool GhostUpdateSlotFree() {
     auto table = reinterpret_cast<volatile uintptr_t*>(addr::TypeUpdateTable);
     return !table[0] || table[0] == reinterpret_cast<uintptr_t>(&GhostUpdate);
@@ -943,6 +1072,7 @@ static void __cdecl FrameHook() {
         EnterCriticalSection(&g_netLock);
         NetReceive();
         NetSendLocalState();
+        CountNewStates();
         peerHere = g_havePeer && now - g_peerStateTick < kPeerStaleMs &&
                    g_peer.stage == Read<int16_t>(addr::Stage) && g_peer.room == Read<int16_t>(addr::Room);
         LeaveCriticalSection(&g_netLock);
