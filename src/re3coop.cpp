@@ -306,6 +306,31 @@ static StatePacket g_peer = {};             // their newest state packet
 static bool        g_havePeer = false;      // have a state packet (this session)
 static DWORD       g_peerStateTick = 0;     // GetTickCount when it arrived
 
+// Smoothing (jitter buffer). Every state packet also goes into this queue,
+// and the ghost takes one per frame (ApplyPeerState), keeping a reserve. So it
+// plays the partner's frames in order, a few frames behind the newest: when
+// packets are late, the reserve fills the gap instead of the ghost standing
+// still and then jumping; when one is early, it waits in the reserve instead
+// of being skipped.
+// The reserve adapts (g_reserveTarget, set in CountNewStates): a wait of N
+// frames between packets needs N states in reserve to bridge it, so the
+// target rises to the longest recent wait (max 6), and after 5 s without
+// such a wait it drops by one every 2 s. Measured: on a calm link (first
+// two-PC data, 2026-12-13) nearly every hiccup is one late packet, target 1;
+// in a zombie fight on the second test, packets came in clumps of 3-6 with
+// waits of 3-4 frames, which a fixed reserve of 1-2 couldn't bridge.
+// F6 turns smoothing off to compare (then the ghost shows the newest state).
+constexpr int kStateQueueLen = 16;
+constexpr int kMaxReserve    = 6;
+static volatile LONG g_reserveTarget = 1;        // game thread writes
+static StatePacket g_stateQueue[kStateQueueLen]; // under g_netLock
+static int         g_queueHead = 0, g_queueCount = 0;
+static volatile LONG g_smoothing = 1;
+// What the ghost did, counted like the arrivals (pauses left out): frames it
+// had no new state to show and stood still, and states it skipped to stay
+// one frame behind (when more arrived than it plays).
+static volatile LONG g_ghostStill = 0, g_ghostSkipped = 0;
+
 static bool NetReady() { return g_sock != INVALID_SOCKET; }
 
 // Status line for the once-per-second state print (main thread; the peer
@@ -326,9 +351,12 @@ static void PrintNetStatus() {
     LONG f0 = InterlockedExchange(&g_framesByNew[0], 0), f1 = InterlockedExchange(&g_framesByNew[1], 0);
     LONG f2 = InterlockedExchange(&g_framesByNew[2], 0), f3 = InterlockedExchange(&g_framesByNew[3], 0);
     LONG wait = InterlockedExchange(&g_longestWait, 0);
+    LONG still = InterlockedExchange(&g_ghostStill, 0), skipped = InterlockedExchange(&g_ghostSkipped, 0);
     if (f0 + f1 + f2 + f3)
-        Log("Smooth: frames with 0/1/2/3+ new partner states: %ld/%ld/%ld/%ld, longest wait %ld frame%s\n",
-            f0, f1, f2, f3, wait, wait == 1 ? "" : "s");
+        Log("Smooth: frames with 0/1/2/3+ new partner states: %ld/%ld/%ld/%ld, longest wait %ld frame%s | "
+            "ghost (smoothing %s, reserve %ld): stood still %ld, skipped %ld\n",
+            f0, f1, f2, f3, wait, wait == 1 ? "" : "s", g_smoothing ? "on" : "OFF",
+            g_reserveTarget, still, skipped);
 }
 
 // Reads re3coop.ini (creates it with loopback defaults the first time),
@@ -520,6 +548,7 @@ static void NetReceive() {
                 p.h.session == g_session ? " (our own packets: loopback test)" : "");
             g_peerSession = p.h.session;
             g_havePeer = false;
+            g_queueCount = 0;
         }
         g_peerKnown = true;
         g_peerSeq = p.h.seq;
@@ -528,6 +557,10 @@ static void NetReceive() {
             g_peer = p;
             g_havePeer = true;
             ++g_statesSinceFrame;
+            // Into the smoothing queue; when it's full, the oldest goes.
+            g_stateQueue[(g_queueHead + g_queueCount) % kStateQueueLen] = p;
+            if (g_queueCount < kStateQueueLen) ++g_queueCount;
+            else g_queueHead = (g_queueHead + 1) % kStateQueueLen;
             g_peerStateTick = g_peerSeenTick;
             g_peerInGame = true;
         } else {
@@ -633,20 +666,59 @@ static void SetGhostHidden(uintptr_t ghost, bool hidden) {
 // The hidden bit is set every frame, not only on a status change, because a
 // respawned ghost starts hidden (see DoSpawnOnGameThread).
 static void ApplyPeerState(uintptr_t ghost) {
-    // Take a consistent copy: our main thread may be receiving right now.
-    StatePacket peer;
+    // The state to show this frame comes out of the smoothing queue. Take it
+    // under the lock: our main thread may be receiving right now.
+    static StatePacket peer = {};      // what the ghost shows (game thread)
+    static bool  haveShown = false;
+    static int   stillRun = 0;         // frames in a row with nothing to show
+    static DWORD lastApply = 0;
+    DWORD now = GetTickCount();
+    bool resumed = now - lastApply > 500; // our game was paused (door, menu)
+    lastApply = now;
+
     EnterCriticalSection(&g_netLock);
     bool  have      = g_havePeer;
     DWORD seenTick  = g_peerSeenTick;
     DWORD stateTick = g_peerStateTick;
-    peer = g_peer;
+    // Smoothing on: play one state per frame and keep the rest in reserve,
+    // up to the target + 1 (room for one early packet). More than that means
+    // a backlog after our own pause, or the other PC running slightly faster:
+    // skip ahead. A reserve above the target for 2 s is trimmed by skipping
+    // one state, so the ghost stays only as far behind as the network needs
+    // (this is also how it catches up after the target drops). Off: jump to
+    // the newest.
+    static int deepFrames = 0;
+    int q = g_queueCount;
+    int take = q;
+    if (g_smoothing && q > 0) {
+        int target = g_reserveTarget;
+        int keep = target + 1;
+        take = q > keep + 1 ? q - keep : 1;
+        if (q - take > target) { if (++deepFrames >= 60) { ++take; deepFrames = 0; } }
+        else deepFrames = 0;
+    }
+    if (take > 0) {
+        peer = g_stateQueue[(g_queueHead + take - 1) % kStateQueueLen];
+        haveShown = true;
+        g_queueHead = (g_queueHead + take) % kStateQueueLen;
+        g_queueCount -= take;
+    }
     LeaveCriticalSection(&g_netLock);
+    if (!have) haveShown = false; // new session: the old state means nothing
+
+    // Count what the ghost did. A wait of 15+ frames is the partner pausing.
+    if (resumed) stillRun = 0;
+    else if (take == 0) { if (haveShown) ++stillRun; }
+    else {
+        if (stillRun > 0 && stillRun < 15) InterlockedExchangeAdd(&g_ghostStill, stillRun);
+        stillRun = 0;
+        if (take > 1) InterlockedExchangeAdd(&g_ghostSkipped, take - 1);
+    }
 
     enum { kShowing, kNoData, kGone, kOtherRoom, kIdle, kStale };
     static int lastStatus = -1;
-    DWORD now = GetTickCount();
     int status = kShowing;
-    if (!have) status = kNoData;
+    if (!have || !haveShown) status = kNoData;
     else if (now - seenTick > kPeerGoneMs) status = kGone;
     else if (peer.stage != Read<int16_t>(addr::Stage) || peer.room != Read<int16_t>(addr::Room))
         status = kOtherRoom;
@@ -1037,19 +1109,31 @@ static int   g_runFrames = 0;
 static bool  g_autoSpawnDone = false;
 
 // Game thread, with g_netLock held, once per gameplay frame after NetReceive.
-static int g_emptyRun = 0; // frames in a row without a new state
+// Counts arrivals for the Smooth: line and sets the smoothing reserve target.
+static int g_emptyRun = 0;   // frames in a row without a new state
+static int g_calmFrames = 0; // frames since a wait as long as the target
 static void CountNewStates() {
     int n = g_statesSinceFrame;
     g_statesSinceFrame = 0;
     // First frame after a pause: whatever piled up meanwhile isn't jitter.
     if (g_runFrames <= 1) { g_emptyRun = 0; return; }
-    if (n == 0) { ++g_emptyRun; return; }
-    // A wait of half a second or more is the partner pausing, not the network.
-    if (g_emptyRun > 0 && g_emptyRun < 15) {
-        InterlockedExchangeAdd(&g_framesByNew[0], g_emptyRun);
-        if (g_emptyRun > g_longestWait) InterlockedExchange(&g_longestWait, g_emptyRun);
+    if (++g_calmFrames >= 150) {   // 5 s without needing the whole reserve
+        if (g_reserveTarget > 1) InterlockedDecrement(&g_reserveTarget);
+        g_calmFrames = 90;         // the next step down comes 2 s later
     }
+    if (n == 0) { ++g_emptyRun; return; }
+    int wait = g_emptyRun;
     g_emptyRun = 0;
+    // A wait of half a second or more is the partner pausing, not the network.
+    if (wait > 0 && wait < 15) {
+        InterlockedExchangeAdd(&g_framesByNew[0], wait);
+        if (wait > g_longestWait) InterlockedExchange(&g_longestWait, wait);
+        if (wait >= g_reserveTarget) {
+            g_calmFrames = 0;
+            if (wait > g_reserveTarget)
+                InterlockedExchange(&g_reserveTarget, wait < kMaxReserve ? wait : kMaxReserve);
+        }
+    }
     InterlockedIncrement(&g_framesByNew[n < 3 ? n : 3]);
 }
 
@@ -1372,7 +1456,8 @@ static DWORD WINAPI MainThread(LPVOID module) {
         static_cast<unsigned>(addr::FrameHookSite));
     Log("F9 = ready (lobby, at the title screen: both ready -> countdown -> New Game on GO). "
         "The ghost spawns by itself when your partner is in your room.\n"
-        "F10 = spawn the ghost by hand. F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
+        "F10 = spawn the ghost by hand. F6 = smoothing on/off (to compare). F7 = log Jill vs ghost. "
+        "F8 = record memory for 8 s.\n");
 
     // Check the keys every 50 ms; print the state once per second.
     int tick = 0;
@@ -1392,6 +1477,15 @@ static DWORD WINAPI MainThread(LPVOID module) {
         bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (f10Down && !f10WasDown) RequestSpawn();
         f10WasDown = f10Down;
+        static bool f6WasDown = false;
+        bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        if (f6Down && !f6WasDown) {
+            LONG on = !g_smoothing;
+            InterlockedExchange(&g_smoothing, on);
+            Log(on ? "[smooth] Smoothing ON: the ghost plays your partner's frames in order, a few frames behind (more when the link is choppy).\n"
+                   : "[smooth] Smoothing OFF: the ghost jumps to the newest state (the old way).\n");
+        }
+        f6WasDown = f6Down;
         static bool f7WasDown = false;
         bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         if (f7Down && !f7WasDown) DumpCompare();
