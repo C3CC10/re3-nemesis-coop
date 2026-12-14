@@ -70,7 +70,9 @@ The position is stored four times. Only set 1 moves Jill when edited; the others
 | Type | +0x4A | 1 byte | 0x34/0x35/0x36: health saved separately, likely Nemesis. |
 | Position X / Y / Z | +0x34 / +0x38 / +0x3C | 4 bytes, signed each | Same as Jill. |
 | Health | +0xCC | 2 bytes, signed | Verified on a zombie: −1 when killed. A fresh zombie showed 60. |
-| Enemy state / AI | | | offset in struct |
+| Main state ("routine") | +0x04 (+0x05..+0x07 sub-states) | 1 byte each | Indexes the per-type AI state table, see "Enemy update and AI". 0 = setup. |
+| Animation / frame | +0xC8 / +0xC9 | 1 byte each | Very likely (code + 2026-12-14 log). +0xE4 = pointer to the current frame entry. |
+| Part count / parts | +0x08 / +0x108 | byte / pointer | Same as Jill: parts array, stride 0xBC. Zombie 0x1E: 11 parts; type 0x2D: 15. |
 
 ### Character list observations
 
@@ -170,6 +172,38 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
 - Part layout confirmed by the loader's init loop: +0x14 local MATRIX (9 shorts rotation, translation = the offset at +0x28..+0x33), +0x40 combined MATRIX (rotation at +0x40..+0x51, translation +0x54..+0x5F), +0x68 color `0x808080`.
 - The room heap (`0x00A5C8A0`) is a plain bump allocator: no limit checks anywhere it's written. A few functions read it without writing (`0x0043DF7D`, `0x0043E4C1`, ...), probably using the space after it as scratch.
 
+### Enemy update and AI (found 2026-12-14 from the disassembly; partly checked in game, see the test at the end)
+
+- **Per-frame update:** the character loop in `0x0042B0E0` walks list slots 1+ (from `0x0042B908`). For each block with flags bit 0 set and +0x47 bit 7 clear, it stores the distance to Jill at +0x154, then `call [0x00A5E508 + type*4](block)` at `0x0042B978` (7 bytes: `FF 94 96 A8 3D 00 00`; esi = `0x00A5A760` in that function).
+- `0x00A5E508` (per-type update table) is filled per room by `0x00438B20` from a bank table at `0x00A5E6C8`: two banks of 0x70 entries, filled once at startup by `0x00438880`, with the bank in use tracked at `0x00A5EA88`.
+- **Types in our logs:** 0x1E (zombie; update `0x004CA520`) and 0x2D (update `0x0048A2F0`; HP 250, Y around -2000, six of them in R10D).
+- **Zombie update `0x004CA520(block)`, in order:**
+  1. **Pick a target:** normally Jill's position `0x00A5CC28`. It's **list slot 1's block (`[0x00A5CDC8]` + 0x34)** when global `0x00A61F5C` bit 31 is set and the top bits of block +0x158 are 0x40000000, or when block +0x47 bit 1 is set. `0x004ED620(block, targetPos, [+0x1E9], 0)` then works out where the target is.
+  2. **Count down timers** at +0x1ED, +0x1F2, +0x1FB, +0x12D and +0x1E4.
+  3. **The AI:** `call [0x0052EF1C + byte(+0x04)*4](block, [+0xF0], [+0xF4])`.
+     - Byte +0x04 is the main state: 0 = `0x004CA6C0` (setup: rolls random numbers with `0x00426AD0`, then sets +0x04 = 1); 1 = `0x004CB8B0`; 2 = `0x004CB930`; 3 = `0x004CBB60`; 4 = `0x004CBC90`; 7 = `0x004CBEA0`.
+     - The states dispatch further on bytes +0x05 and +0x06 (more tables from `0x0052EF40`).
+  4. **Animation-frame events:** if the high nibble of the word at `[+0xE4]` is 0x1000 or 0x7000, it calls `0x004C2CA0`.
+  5. **Collision heights:** `0x00458010` sets +0x134/+0x136 from part Y (the parts array is `[+0x108]`, stride 0xBC; translation Y is at part +0x58).
+  6. **Sound:** `0x00456B70` takes the frame event's high nibble n and calls `0x00429D70(n-1, block)`, probably a sound such as a footstep. +0x1DC = the previous state.
+- **Animation player `0x004364B0(block, arg1, animTable, flags)`** (648 callers, all in AI states):
+  - +0xC8 = animation number. Its entry is at animTable + n*8: u16 frame count, then u16 offset to the frames.
+  - +0xC9 = frame number.
+  - +0xE4 = pointer to the current frame's 2-byte entry: the low byte is the keyframe and the high nibble is the event above.
+  - It then calls `0x00436B90` or `0x00436570`, probably to set the part rotations. `0x00437040` (158 callers) also sets +0xE4.
+  - **The AI picks the animations, so skipping the AI also stops the animation.**
+- **Test 2026-12-14 (03:36 clip + log, `shared-world` build, R10D right after the New Game intro):**
+  - **The update hook works.** The game's call at `0x0042B978` now goes to `CharUpdateDispatch`, and nothing changed until F5. With F5, 360 updates a second were skipped (12 enemies x 30 frames), and the zombies froze mid-pose. End restored the original bytes cleanly.
+  - **+0xC8 / +0xC9 are the animation and frame (very likely).**
+    - Animation numbers change with the state: walking (state 01.01) plays animations 0-2; 01.07 plays 23/24 and 10; the grab (01.03) goes 12 -> 13 -> 14.
+    - The frame number climbs during an animation (seen up to 52) and stops with F5.
+  - **Part counts (+0x08):** zombie type 0x1E has 11 parts; type 0x2D has 15. At 0x14 bytes per part, a zombie's pose is 220 bytes.
+  - **Type 0x2D in R10D:** six of them, 15 parts, HP 250, about 2000 units up (Y around -2000). They stayed in state 01.00 with animation 0 the whole time. Unknown what they are; maybe something on the rooftops.
+  - **Slot 1** was empty, with partner flag `0x00A61F5C` bit 31 off, the whole time in R10D.
+  - **Freezing a zombie mid-grab traps Jill.** Zombie slot 3 was in its grab (state 01.03.08, animation 14) when F5 was pressed. Jill's HP still dropped once more (170 -> 140), and her position didn't change for the last 15 s. The zombie's own update is likely what ends a grab, so mirrored grabs need their own handling (design doc: "host asks the grabbed player first").
+  - **Not answered yet:** whether shots lower a frozen zombie's HP. No enemy's HP changed during the freezes.
+- **Story-partner slot:** list slot 1 (`0x00A5CDC8`) is read in 49 functions, so the game has a real "partner" character (Carlos or Brad fighting beside Jill). Zombies already know how to target it (step 1 above). Idea: put the client's ghost in slot 1 on the host, so zombies chase and grab it with the game's own code.
+
 ### Other globals
 
 | Address | What |
@@ -200,6 +234,16 @@ Our own code, not the game's, but recorded here so the packet layout has one pla
 - Plain Winsock UDP, non-blocking, port from `build\re3coop.ini` (`port=27300`, `peer=IP:port`). `SIO_UDP_CONNRESET` is turned off: otherwise Windows turns an ICMP "port unreachable" from a peer that isn't running yet into a `WSAECONNRESET` error on the next `recvfrom`.
 - All socket work runs on the game thread inside the frame hook (`0x0042B8EA` → `FrameHook`): read every waiting packet, keep the newest, then send one `StatePacket` per gameplay frame (~30/s). No network thread, so no locking against the game.
 - Packets (packed), **version 2** since the `lobby` branch: a 16-byte header (magic `0x4F433352`, version, kind, flags, session id (random per DLL load), sequence number shared by both kinds). Kind 0 = state (522 bytes, game thread, once per gameplay frame): part count, stage, room, X/Y/Z (block +0x34/+0x38/+0x3C), floor (+0x122), angles (+0x6C/+0x6E/+0x70), then 24 part poses of 0x14 bytes from the parts array (+0x108). Kind 1 = lobby (header only, main thread, every 50 ms while our frame hook isn't running: title screen, loading, doors, menus): flags bit 0 = ready, bit 1 = countdown running or GO < 3 s ago. A `CRITICAL_SECTION` keeps the two threads off the socket at the same time. Version 1 (milestone 4 to autoload) had no kind byte and is dropped, with a one-time log line naming the version.
+- **Version 3 (`shared-world` branch, 2026-12-14):**
+  - **Roles:** header flags bit 0x80 on every packet = the sender is the host. Set with `role=host` under `[net]` in re3coop.ini; the default is client. Both or neither host: logged, and no enemy sharing.
+  - **Kind 2 = enemies,** host to client, every gameplay frame while the client is in the host's room. Each packet stays under 1200 bytes: a head (stage, room, host frame number, total enemies, records in this packet), then the records.
+    - Each 32-byte record: index, type, part count, animation, frame, state[4], hidden bit, HP, floor, angles[3], X/Y/Z. Then part count x 0x14 bytes of part rotations.
+    - Index = the enemy's place among slots 2+ leaving out the ghost, so both PCs number a room's enemies the same way even if the ghost spawned between them.
+    - A zombie record is 252 bytes. 12 enemies come to about 3 packets a frame, roughly 100 KB/s.
+  - **The client mirrors:** once the host's data for its room arrives, `CharUpdateDispatch` calls `MirrorEnemy` instead of each enemy's own update, for as long as the client stays in that room.
+    - Each frame it copies position, floor, angles, HP, state (when the host's main state isn't 0), animation, frame, the hidden bit and part rotations.
+    - Exceptions: an enemy still in its own setup (state 0) runs it first. An enemy with no host match (missing, or another type) is frozen and logged.
+    - Before each copy it compares the enemy's HP and state with what it wrote last frame. A difference means the client's own game changed it (a hit), logged as `[hit]`.
 - Receiver drops packets with a bad size/magic/version, and older sequence numbers from the same session. A new session id resets the peer's state (their DLL restarted). A packet with our own session id is our echo (loopback test) and is shown 1500 units to the side.
 - Ghost rules (`lobby` branch, in milliseconds so they also run while our game is paused): shows the newest state; frozen if no state for 2 s (door/menu on the other PC, their heartbeats still arrive); hidden if no packets at all for 10 s, the peer is in another room, or only heartbeats for 60 s (title screen, long pause).
 - Verified: loopback (13:49 clip) and two PCs on a LAN (14:37 clip): ~30 packets/s each way, 0 dropped.

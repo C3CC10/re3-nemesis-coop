@@ -54,6 +54,13 @@ namespace addr {
     // the type byte. Called every frame from the loop at 0x0042B978 as
     // cdecl void fn(block*). Jill's type has no entry here.
     constexpr uintptr_t TypeUpdateTable = 0x00A5E508;
+    // The loop's 7-byte 'call [esi+edx*4+0x3DA8]' (esi = 0x00A5A760, so the
+    // table above). Starts 8-byte aligned; the byte after it begins 'add esp,8'.
+    constexpr uintptr_t CharUpdateCall  = 0x0042B978;
+    constexpr uintptr_t Placeholder     = 0x00A5CE70; // empty list slots point here
+    // Bit 31: zombies may target list slot 1 (the story partner) instead of
+    // Jill, see the zombie update 0x004CA520.
+    constexpr uintptr_t PartnerFlags    = 0x00A61F5C;
     // Setup the game runs right after every clone (see 0x0048B7C4):
     constexpr uintptr_t SetupCollision  = 0x00456DB0; // cdecl (blk+0x160, 0, size, 0, blk+0x34)
     constexpr uintptr_t RegisterSubObj  = 0x0045C340; // cdecl (blk+0x80, 0)
@@ -83,6 +90,11 @@ namespace off {
     // per-frame loop at 0x0042BAA0 draws each character's shadow at this
     // height (0x00457130); X/Z come from the position at +0x34.
     constexpr uintptr_t Floor  = 0x122;
+    // Enemy AI/animation (from the code, being checked by the logging below):
+    constexpr uintptr_t State  = 0x04;  // 4 bytes: main state, sub-states
+    constexpr uintptr_t Parts  = 0x08;  // uint8 part count (array at +0x108)
+    constexpr uintptr_t Anim   = 0xC8;  // uint8 animation number
+    constexpr uintptr_t Frame  = 0xC9;  // uint8 frame in that animation
 }
 
 constexpr int kFirstEnemySlot = 2;
@@ -129,7 +141,15 @@ static void PrintState() {
 
     Log("\n=== Room R%X%02X | Jill HP %d | pos (%d, %d, %d) ===\n",
            stage + 1, room, jill.health, jill.x, jill.y, jill.z);
-    Log("Characters after Jill's slots: %d | frame hook calls: %ld\n", count, g_hookFrames);
+    uintptr_t slot1 = Read<uint32_t>(addr::CharList + 4);
+    bool partnerFlag = (Read<uint32_t>(addr::PartnerFlags) & 0x80000000u) != 0;
+    if (slot1 == addr::Placeholder || !slot1)
+        Log("Characters after Jill's slots: %d | frame hook calls: %ld | slot 1 empty%s\n",
+            count, g_hookFrames, partnerFlag ? ", partner flag ON" : "");
+    else
+        Log("Characters after Jill's slots: %d | frame hook calls: %ld | slot 1 = type 0x%02X at 0x%08X%s\n",
+            count, g_hookFrames, Read<uint8_t>(slot1 + off::Type), static_cast<unsigned>(slot1),
+            partnerFlag ? ", partner flag ON" : "");
 
     for (int i = 0; i < count; ++i) {
         int slot = kFirstEnemySlot + i;
@@ -138,8 +158,14 @@ static void PrintState() {
         if (block && ReadCharacter(block, c)) {
             // Flags bit 4 = hidden (see kFlagHidden).
             bool hidden = (Read<uint32_t>(block) & 0x10) != 0;
-            Log("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)%s%s\n",
+            // State bytes, animation:frame and part count, for the shared
+            // world work (which fields drive an enemy's animation).
+            uint32_t st = Read<uint32_t>(block + off::State);
+            Log("  slot %2d  type 0x%02X  HP %5d  pos (%d, %d, %d)  state %02X.%02X.%02X.%02X  anim %3u:%-3u  parts %2u%s%s\n",
                    slot, c.type, c.health, c.x, c.y, c.z,
+                   st & 0xFF, (st >> 8) & 0xFF, (st >> 16) & 0xFF, st >> 24,
+                   Read<uint8_t>(block + off::Anim), Read<uint8_t>(block + off::Frame),
+                   Read<uint8_t>(block + off::Parts),
                    c.health < 0 ? "  [dead]" : "", hidden ? "  [hidden]" : "");
         } else {
             Log("  slot %2d  (unreadable)\n", slot);
@@ -228,11 +254,14 @@ static void MirrorJillPose(uintptr_t ghost) {
 #endif
 
 constexpr uint32_t kPacketMagic   = 0x4F433352; // bytes "R3CO"
-// 2: header with a kind byte; lobby packets. Version 1 builds can't talk to
+// 2: header with a kind byte; lobby packets. 3: host/client roles and enemy
+// packets (shared-world branch). Builds with another version can't talk to
 // this one (each side drops the other's packets and says so once).
-constexpr uint16_t kPacketVersion = 2;
+constexpr uint16_t kPacketVersion = 3;
 constexpr uint8_t  kKindState     = 0;    // gameplay: Jill's state, every frame
 constexpr uint8_t  kKindLobby     = 1;    // outside gameplay: heartbeat + ready flag
+constexpr uint8_t  kKindEnemies   = 2;    // host, gameplay: its room's enemies, every frame
+constexpr uint8_t  kFlagFromHost  = 0x80; // header flags, any kind: the sender is the host
 constexpr uint8_t  kLobbyReady    = 0x01; // lobby flags
 constexpr int  kNetParts          = 24;   // Jill has 23 parts
 constexpr int  kPartPoseSize      = 0x14; // part +0x14..+0x27: local rotation
@@ -275,7 +304,36 @@ struct StatePacket {
 struct LobbyPacket {
     PacketHeader h;
 };
+// Enemies, host -> client, every gameplay frame while the client is in the
+// host's room. One frame's enemies are split over as many packets as needed
+// to keep each under ~1200 bytes (no IP fragmentation). Each packet: this
+// head, then `records` EnemyRecords, each followed by partCount * 0x14 bytes
+// of part rotations.
+struct EnemyPacketHead {
+    PacketHeader h;
+    int16_t  stage, room;
+    uint32_t hostFrame;      // the host's gameplay frame counter
+    uint8_t  total;          // enemies the host has in this room
+    uint8_t  records;        // records in this packet
+};
+// "index" = the enemy's place among the room's characters in list slots 2+,
+// leaving out the ghost. Both PCs spawn a room's enemies in the same order,
+// but the ghost can land between them at a different place on each PC.
+struct EnemyRecord {
+    uint8_t  index, type, partCount;
+    uint8_t  anim, frame;    // +0xC8 / +0xC9
+    uint8_t  state[4];       // +0x04..+0x07
+    uint8_t  hidden;         // flags bit 4
+    int16_t  hp;             // +0xCC
+    int16_t  floor;          // +0x122
+    int16_t  angles[3];      // +0x6C / +0x6E / +0x70
+    int32_t  x, y, z;
+};
 #pragma pack(pop)
+constexpr int kMaxEnemies      = 40;   // list slots 2..41
+constexpr int kMaxEnemyParts   = 24;
+constexpr int kMaxDatagram     = 1200; // our packets stay under this
+constexpr int kRecvBufferSize  = 1500;
 
 static SOCKET      g_sock = INVALID_SOCKET;
 static sockaddr_in g_peerAddr = {};
@@ -303,6 +361,25 @@ static DWORD       g_peerSeenTick = 0;      // GetTickCount of the last packet, 
 static bool        g_peerInGame = false;    // their last packet was a state packet
 static uint8_t     g_peerLobbyFlags = 0;    // flags of their last lobby packet
 static StatePacket g_peer = {};             // their newest state packet
+// Roles (shared world). The host's game is the world; the client's enemies
+// copy the host's. Set with role=host in re3coop.ini; default client.
+static bool        g_isHost = false;
+static bool        g_peerIsHost = false;        // their packets carry kFlagFromHost
+// The host's newest enemy data, under g_netLock (written by NetReceive).
+struct EnemyMirror {
+    EnemyRecord r;
+    uint8_t     parts[kMaxEnemyParts][0x14];
+    bool        have;
+};
+static EnemyMirror g_enemyIn[kMaxEnemies];
+static int16_t     g_enemyInStage = -1, g_enemyInRoom = -1;
+static uint32_t    g_enemyInFrame = 0;
+static int         g_enemyInTotal = 0;
+static DWORD       g_enemyInTick = 0;
+static bool        g_enemyInNew = false;        // newer than the game thread's copy
+// For the per-second log: host side sent, client side copied/frozen.
+static volatile LONG g_enemyPacketsSent = 0, g_enemiesSent = 0;
+static volatile LONG g_mirroredCount = 0, g_unmatchedCount = 0, g_mirrorAge = 0;
 static bool        g_havePeer = false;      // have a state packet (this session)
 static DWORD       g_peerStateTick = 0;     // GetTickCount when it arrived
 
@@ -357,6 +434,13 @@ static void PrintNetStatus() {
             "ghost (smoothing %s, reserve %ld): stood still %ld, skipped %ld\n",
             f0, f1, f2, f3, wait, wait == 1 ? "" : "s", g_smoothing ? "on" : "OFF",
             g_reserveTarget, still, skipped);
+    LONG packets = InterlockedExchange(&g_enemyPacketsSent, 0), sentEnemies = InterlockedExchange(&g_enemiesSent, 0);
+    LONG mirrored = InterlockedExchange(&g_mirroredCount, 0), unmatched = InterlockedExchange(&g_unmatchedCount, 0);
+    if (packets)
+        Log("Enemies: sent the client %ld enemy states in %ld packets\n", sentEnemies, packets);
+    if (mirrored || unmatched)
+        Log("Enemies: copied the host's %ld times, %ld frozen without a match | host data %ld ms old\n",
+            mirrored, unmatched, g_mirrorAge);
 }
 
 // Reads re3coop.ini (creates it with loopback defaults the first time),
@@ -382,12 +466,20 @@ static void NetInit(HMODULE module) {
                 "port=%d\n"
                 "; The other PC as IP:port. 127.0.0.1 with this PC's own port is the\n"
                 "; loopback test: the ghost shows your own movement, %d units to the side.\n"
-                "peer=127.0.0.1:%d\n", kDefaultPort, kLoopbackOffsetX, kDefaultPort);
+                "peer=127.0.0.1:%d\n"
+                "; host = this PC's game is the shared world (its enemies are sent to the\n"
+                "; other PC); client = the other PC is the host. Exactly one PC is host.\n"
+                "role=client\n", kDefaultPort, kLoopbackOffsetX, kDefaultPort);
             fclose(f);
             Log("[net] Created %s with loopback settings.\n", ini);
         }
     }
     int localPort = static_cast<int>(GetPrivateProfileIntA("net", "port", kDefaultPort, ini));
+    char role[16] = {};
+    GetPrivateProfileStringA("net", "role", "client", role, sizeof(role), ini);
+    g_isHost = _stricmp(role, "host") == 0;
+    Log("[net] This PC is the %s (role=%s in re3coop.ini).\n", g_isHost ? "HOST: its world is the shared one"
+                                                                      : "CLIENT: its enemies copy the host's", role);
     char peer[128] = {};
     GetPrivateProfileStringA("net", "peer", "127.0.0.1:27300", peer, sizeof(peer), ini);
 
@@ -453,7 +545,7 @@ static void FillHeader(PacketHeader& h, uint8_t kind, uint8_t flags) {
     h.magic   = kPacketMagic;
     h.version = kPacketVersion;
     h.kind    = kind;
-    h.flags   = flags;
+    h.flags   = static_cast<uint8_t>(flags | (g_isHost ? kFlagFromHost : 0));
     h.session = g_session;
     h.seq     = static_cast<uint32_t>(InterlockedIncrement(&g_sendSeq));
 }
@@ -498,14 +590,128 @@ static void NetSendLocalState() {
     SendPacket(&p, sizeof(p));
 }
 
+// ---- Enemies, host -> client (shared world, step 1) -------------------------
+// The host's game is the world. While the client is in the host's room, the
+// host sends every enemy's state each frame; the client's enemies skip their
+// own AI and copy it (MirrorEnemy, called from CharUpdateDispatch).
+
+// Visits the room's enemies in list order, leaving out the ghost: fn(index, block).
+template <typename F> static void ForEachEnemy(F fn) {
+    uintptr_t end = Read<uint32_t>(addr::CharListEnd);
+    uintptr_t first = addr::CharList + kFirstEnemySlot * 4;
+    if (end < first || end > addr::CharList + kMaxSlots * 4) return;
+    int index = 0;
+    for (uintptr_t at = first; at < end && index < kMaxEnemies; at += 4) {
+        uintptr_t block = Read<uint32_t>(at);
+        if (!block || block == g_ghostBlock || block == addr::Placeholder) continue;
+        fn(index++, block);
+    }
+}
+
+// Game thread (host): send our room's enemies. ~250 bytes per zombie, so a
+// room with 12 enemies is 3-4 packets per frame (~100 KB/s).
+static void NetSendEnemies() {
+    alignas(4) uint8_t buf[kMaxDatagram + 64];
+    auto* head = reinterpret_cast<EnemyPacketHead*>(buf);
+    size_t used = sizeof(EnemyPacketHead);
+    int total = 0;
+    ForEachEnemy([&](int, uintptr_t) { ++total; });
+    static uint32_t frameNo = 0;
+    ++frameNo;
+    auto startPacket = [&]() {
+        memset(head, 0, sizeof(*head));
+        head->stage = Read<int16_t>(addr::Stage);
+        head->room  = Read<int16_t>(addr::Room);
+        head->hostFrame = frameNo;
+        head->total = static_cast<uint8_t>(total);
+        used = sizeof(EnemyPacketHead);
+    };
+    auto flush = [&]() {
+        FillHeader(head->h, kKindEnemies, 0);
+        SendPacket(buf, static_cast<int>(used));
+        InterlockedIncrement(&g_enemyPacketsSent);
+    };
+    startPacket();
+    __try {
+        ForEachEnemy([&](int index, uintptr_t block) {
+            unsigned n = Read<uint8_t>(block + off::Parts);
+            uintptr_t parts = Read<uint32_t>(block + 0x108);
+            if (!parts || n > kMaxEnemyParts) n = 0;
+            size_t size = sizeof(EnemyRecord) + n * kPartPoseSize;
+            if (used + size > kMaxDatagram) { flush(); startPacket(); }
+            auto* rec = reinterpret_cast<EnemyRecord*>(buf + used);
+            rec->index = static_cast<uint8_t>(index);
+            rec->type = Read<uint8_t>(block + off::Type);
+            rec->partCount = static_cast<uint8_t>(n);
+            rec->anim = Read<uint8_t>(block + off::Anim);
+            rec->frame = Read<uint8_t>(block + off::Frame);
+            for (int k = 0; k < 4; ++k) rec->state[k] = Read<uint8_t>(block + off::State + k);
+            rec->hidden = (Read<uint32_t>(block) & kFlagHidden) ? 1 : 0;
+            rec->hp = Read<int16_t>(block + off::Health);
+            rec->floor = Read<int16_t>(block + off::Floor);
+            for (int k = 0; k < 3; ++k) rec->angles[k] = Read<int16_t>(block + 0x6C + k * 2);
+            rec->x = Read<int32_t>(block + off::X);
+            rec->y = Read<int32_t>(block + off::Y);
+            rec->z = Read<int32_t>(block + off::Z);
+            for (unsigned i = 0; i < n; ++i)
+                memcpy(buf + used + sizeof(EnemyRecord) + i * kPartPoseSize,
+                       reinterpret_cast<const void*>(parts + i * 0xBC + 0x14), kPartPoseSize);
+            used += size;
+            ++head->records;
+            InterlockedIncrement(&g_enemiesSent);
+        });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool logged = false;
+        if (!logged) { logged = true; Log("[enemy] Exception while reading our enemies to send.\n"); }
+        return;
+    }
+    if (head->records > 0 || total == 0) flush();
+}
+
+// With g_netLock held: one enemy packet from the host.
+static void ReceiveEnemies(const uint8_t* data, int size) {
+    if (g_isHost || !g_peerIsHost) return;
+    auto* head = reinterpret_cast<const EnemyPacketHead*>(data);
+    if (head->stage != g_enemyInStage || head->room != g_enemyInRoom) {
+        // The host is in another room now: forget the old room's enemies.
+        for (auto& e : g_enemyIn) e.have = false;
+        g_enemyInStage = head->stage;
+        g_enemyInRoom = head->room;
+        g_enemyInFrame = 0;
+    }
+    if (static_cast<int32_t>(head->hostFrame - g_enemyInFrame) > 0) g_enemyInFrame = head->hostFrame;
+    g_enemyInTotal = head->total < kMaxEnemies ? head->total : kMaxEnemies;
+    size_t at = sizeof(EnemyPacketHead);
+    for (int k = 0; k < head->records; ++k) {
+        if (at + sizeof(EnemyRecord) > static_cast<size_t>(size)) break;
+        EnemyRecord rec;
+        memcpy(&rec, data + at, sizeof(rec));
+        size_t partBytes = static_cast<size_t>(rec.partCount) * kPartPoseSize;
+        if (rec.partCount > kMaxEnemyParts || at + sizeof(rec) + partBytes > static_cast<size_t>(size)) break;
+        if (rec.index < kMaxEnemies) {
+            EnemyMirror& e = g_enemyIn[rec.index];
+            e.r = rec;
+            memcpy(e.parts, data + at + sizeof(rec), partBytes);
+            e.have = true;
+        }
+        at += sizeof(rec) + partBytes;
+    }
+    g_enemyInTick = GetTickCount();
+    g_enemyInNew = true;
+}
+
 // Reads every packet waiting in the socket and keeps the newest state. Call
 // with g_netLock held (game thread in gameplay, main thread otherwise).
 static void NetReceive() {
-    for (int i = 0; i < 64; ++i) {
-        StatePacket p; // the biggest kind; a lobby packet fills just the header
+    for (int i = 0; i < 256; ++i) { // the host sends a few enemy packets per frame
+        union {
+            StatePacket state;  // a lobby packet fills just the header
+            uint8_t     raw[kRecvBufferSize];
+        } buf;
+        StatePacket& p = buf.state;
         sockaddr_in from = {};
         int fromLen = sizeof(from);
-        int r = recvfrom(g_sock, reinterpret_cast<char*>(&p), sizeof(p), 0,
+        int r = recvfrom(g_sock, reinterpret_cast<char*>(buf.raw), sizeof(buf.raw), 0,
                          reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (r == SOCKET_ERROR) {
             int e = WSAGetLastError();
@@ -534,7 +740,8 @@ static void NetReceive() {
         }
         bool isState = p.h.kind == kKindState && r == sizeof(StatePacket) && p.partCount <= kNetParts;
         bool isLobby = p.h.kind == kKindLobby && r == sizeof(LobbyPacket);
-        if (!isState && !isLobby) { InterlockedIncrement(&g_netDropped); continue; }
+        bool isEnemies = p.h.kind == kKindEnemies && r >= static_cast<int>(sizeof(EnemyPacketHead));
+        if (!isState && !isLobby && !isEnemies) { InterlockedIncrement(&g_netDropped); continue; }
 
         bool sameSender = g_peerKnown && p.h.session == g_peerSession;
         if (sameSender && static_cast<int32_t>(p.h.seq - g_peerSeq) <= 0) {
@@ -553,7 +760,21 @@ static void NetReceive() {
         g_peerKnown = true;
         g_peerSeq = p.h.seq;
         g_peerSeenTick = GetTickCount();
-        if (isState) {
+        bool peerHost = (p.h.flags & kFlagFromHost) != 0 && p.h.session != g_session;
+        if ((peerHost != g_peerIsHost || !sameSender) && p.h.session != g_session) {
+            g_peerIsHost = peerHost;
+            if (peerHost && g_isHost)
+                Log("[net] Both PCs are set to role=host in re3coop.ini. Set one to client. No enemy sharing until then.\n");
+            else if (!peerHost && !g_isHost && p.h.session != g_session)
+                Log("[net] Neither PC is the host (role=host in re3coop.ini on one of them). No enemy sharing until then.\n");
+            else if (peerHost)
+                Log("[net] The partner is the host: enemies in their room copy theirs.\n");
+            else
+                Log("[net] The partner is the client: we send them our enemies.\n");
+        }
+        if (isEnemies) {
+            ReceiveEnemies(buf.raw, r);
+        } else if (isState) {
             g_peer = p;
             g_havePeer = true;
             ++g_statesSinceFrame;
@@ -563,8 +784,8 @@ static void NetReceive() {
             else g_queueHead = (g_queueHead + 1) % kStateQueueLen;
             g_peerStateTick = g_peerSeenTick;
             g_peerInGame = true;
-        } else {
-            g_peerLobbyFlags = p.h.flags;
+        } else if (isLobby) {
+            g_peerLobbyFlags = p.h.flags & ~kFlagFromHost;
             g_peerInGame = false;
         }
         InterlockedIncrement(&g_netReceived);
@@ -1142,6 +1363,121 @@ static bool GhostUpdateSlotFree() {
     return !table[0] || table[0] == reinterpret_cast<uintptr_t>(&GhostUpdate);
 }
 
+// ---- Client: our enemies copy the host's ----------------------------------
+// Game thread only. Once the host's enemy data for our room arrives, every
+// enemy in the room skips its own AI for as long as we stay in the room:
+// each frame it copies the host's position, angles, health, state,
+// animation and part rotations (like the ghost copies the partner's Jill).
+// It never goes back to its own AI in that room, not even when the host's
+// data stops (host paused or gone): its AI would resume from the host's
+// state, which its own setup never prepared. A new room starts fresh.
+static EnemyMirror g_enemyMirror[kMaxEnemies]; // copy of g_enemyIn for this frame
+static int     g_mirrorTotal = 0;              // enemies the host has in this room
+static bool    g_mirrorOn = false;             // mirroring in the current room
+static int16_t g_mirrorStage = -1, g_mirrorRoom = -1;
+// What we last wrote into each enemy. If its health or state differs next
+// frame, our own game changed it in between: that's the client hitting it.
+struct EnemyWritten { bool valid; int16_t hp; uint8_t state[4]; };
+static EnemyWritten g_written[kMaxEnemies];
+static bool g_mismatchLogged[kMaxEnemies];
+
+// With g_netLock held, once per gameplay frame after NetReceive.
+static void UpdateEnemyMirror(DWORD now) {
+    int16_t st = Read<int16_t>(addr::Stage), rm = Read<int16_t>(addr::Room);
+    if (st != g_mirrorStage || rm != g_mirrorRoom) {
+        g_mirrorOn = false;
+        g_mirrorStage = st;
+        g_mirrorRoom = rm;
+        g_mirrorTotal = 0;
+        for (auto& e : g_enemyMirror) e.have = false;
+        memset(g_written, 0, sizeof(g_written));
+        memset(g_mismatchLogged, 0, sizeof(g_mismatchLogged));
+    }
+    if (g_isHost || !g_peerIsHost || g_enemyInStage != st || g_enemyInRoom != rm) return;
+    if (g_enemyInNew) {
+        memcpy(g_enemyMirror, g_enemyIn, sizeof(g_enemyMirror));
+        g_mirrorTotal = g_enemyInTotal;
+        g_enemyInNew = false;
+    }
+    InterlockedExchange(&g_mirrorAge, static_cast<LONG>(now - g_enemyInTick));
+    if (!g_mirrorOn && now - g_enemyInTick < 500) {
+        g_mirrorOn = true;
+        Log("[enemy] The host's enemies for R%X%02X arrived: ours stop their own AI and copy the host's "
+            "until we leave this room (host has %d).\n", st + 1, rm, g_mirrorTotal);
+    }
+}
+
+// Called from CharUpdateDispatch for an enemy (not the ghost or slot 1).
+// Returns true when it took the place of the enemy's own update.
+static bool MirrorEnemy(uintptr_t block) {
+    if (!g_mirrorOn) return false;
+    // Let a new enemy run its own setup (main state 0) first, so its fields
+    // are prepared like any enemy's.
+    if (Read<uint8_t>(block + off::State) == 0) return false;
+    int idx = -1;
+    ForEachEnemy([&](int i, uintptr_t b) { if (b == block) idx = i; });
+    if (idx < 0) return false;
+    uint8_t type = Read<uint8_t>(block + off::Type);
+    const EnemyMirror& e = g_enemyMirror[idx];
+    if (idx >= g_mirrorTotal || !e.have) {
+        // The host has no enemy here: ours just stands still.
+        if (!g_mismatchLogged[idx]) {
+            g_mismatchLogged[idx] = true;
+            Log("[enemy] Our enemy #%d (type 0x%02X) has no match on the host (it has %d): frozen.\n",
+                idx, type, g_mirrorTotal);
+        }
+        InterlockedIncrement(&g_unmatchedCount);
+        return true;
+    }
+    if (e.r.type != type) {
+        if (!g_mismatchLogged[idx]) {
+            g_mismatchLogged[idx] = true;
+            Log("[enemy] Enemy #%d is type 0x%02X here but 0x%02X on the host: the rooms spawned different "
+                "enemies. Ours is frozen.\n", idx, type, e.r.type);
+        }
+        InterlockedIncrement(&g_unmatchedCount);
+        return true;
+    }
+    __try {
+        EnemyWritten& w = g_written[idx];
+        int16_t hp = Read<int16_t>(block + off::Health);
+        uint8_t st[4];
+        for (int k = 0; k < 4; ++k) st[k] = Read<uint8_t>(block + off::State + k);
+        if (w.valid && (hp != w.hp || memcmp(st, w.state, 4) != 0))
+            Log("[hit] Our game changed enemy #%d (type 0x%02X) since our last copy: HP %d -> %d, state "
+                "%02X.%02X.%02X.%02X -> %02X.%02X.%02X.%02X\n", idx, type, w.hp, hp,
+                w.state[0], w.state[1], w.state[2], w.state[3], st[0], st[1], st[2], st[3]);
+
+        auto w32 = [&](uintptr_t o, int32_t v) { *reinterpret_cast<volatile int32_t*>(block + o) = v; };
+        auto w16 = [&](uintptr_t o, int16_t v) { *reinterpret_cast<volatile int16_t*>(block + o) = v; };
+        auto w8  = [&](uintptr_t o, uint8_t v) { *reinterpret_cast<volatile uint8_t*>(block + o) = v; };
+        w32(off::X, e.r.x); w32(off::Y, e.r.y); w32(off::Z, e.r.z);
+        w16(off::Floor, e.r.floor);
+        for (int k = 0; k < 3; ++k) w16(0x6C + k * 2, e.r.angles[k]);
+        w16(off::Health, e.r.hp);
+        if (e.r.state[0] != 0)
+            for (int k = 0; k < 4; ++k) w8(off::State + k, e.r.state[k]);
+        w8(off::Anim, e.r.anim);
+        w8(off::Frame, e.r.frame);
+        SetGhostHidden(block, e.r.hidden != 0); // the game's hidden bit, same as the host's
+        uintptr_t parts = Read<uint32_t>(block + 0x108);
+        unsigned n = Read<uint8_t>(block + off::Parts);
+        if (parts && n <= kMaxEnemyParts) {
+            if (e.r.partCount < n) n = e.r.partCount;
+            for (unsigned i = 0; i < n; ++i)
+                memcpy(reinterpret_cast<void*>(parts + i * 0xBC + 0x14), e.parts[i], kPartPoseSize);
+        }
+        w.valid = true;
+        w.hp = Read<int16_t>(block + off::Health);
+        for (int k = 0; k < 4; ++k) w.state[k] = Read<uint8_t>(block + off::State + k);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool logged = false;
+        if (!logged) { logged = true; Log("[enemy] Exception while copying the host's enemy.\n"); }
+    }
+    InterlockedIncrement(&g_mirroredCount);
+    return true;
+}
+
 static void __cdecl FrameHook() {
     reinterpret_cast<void(__cdecl*)()>(addr::FrameHookTarget)();
     if (InterlockedIncrement(&g_hookFrames) == 1)
@@ -1159,6 +1495,9 @@ static void __cdecl FrameHook() {
         CountNewStates();
         peerHere = g_havePeer && now - g_peerStateTick < kPeerStaleMs &&
                    g_peer.stage == Read<int16_t>(addr::Stage) && g_peer.room == Read<int16_t>(addr::Room);
+        // Host: the client is in our room, so send it our enemies.
+        if (g_isHost && !g_peerIsHost && peerHere && g_peer.h.session != g_session) NetSendEnemies();
+        UpdateEnemyMirror(now);
         LeaveCriticalSection(&g_netLock);
     }
 
@@ -1232,6 +1571,61 @@ static bool RetargetCall(uintptr_t site, uintptr_t from, uintptr_t to) {
     VirtualProtect(reinterpret_cast<void*>(blockAddr), 8, protect, &protect);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(blockAddr), 8);
     return seen == oldValue;
+}
+
+// ---- Character update dispatcher -------------------------------------------
+// The game updates every list character (slots 1+) with
+// 'call [0x00A5E508 + type*4](block)' at 0x0042B978. We swap that 7-byte
+// instruction for 'call CharUpdateDispatch' + 2 nops, so every enemy update
+// goes through us first. Today it only does what the game did, unless F5 has
+// frozen the enemies; later the client's mirrored enemies will run their
+// own update here instead of the AI.
+static volatile LONG g_freezeEnemies = 0;   // F5
+static volatile LONG g_frozenThisFrame = 0; // for the log
+static void __cdecl CharUpdateDispatch(uintptr_t block) {
+    bool enemy = block != g_ghostBlock && block != Read<uint32_t>(addr::CharList + 4);
+    if (enemy && g_freezeEnemies) {
+        // Skip the whole update (AI, animation, timers, sounds): the enemy
+        // keeps its last pose, like a mirrored enemy with no host data yet.
+        InterlockedIncrement(&g_frozenThisFrame);
+        return;
+    }
+    // Client in the host's room: copy the host's enemy instead of thinking.
+    if (enemy && MirrorEnemy(block)) return;
+    uint8_t type = Read<uint8_t>(block + off::Type);
+    uintptr_t fn = Read<uint32_t>(addr::TypeUpdateTable + type * 4);
+    if (fn) reinterpret_cast<void(__cdecl*)(uintptr_t)>(fn)(block);
+}
+
+static const uint8_t kCharUpdateOrig[7] = { 0xFF, 0x94, 0x96, 0xA8, 0x3D, 0x00, 0x00 };
+static bool g_dispatchInstalled = false;
+
+// Swaps the code at an 8-byte aligned site from `from` to `to` (len <= 8
+// bytes; the rest of the 8-byte block is kept) with one locked
+// compare-exchange, so the game thread never runs a half-written instruction.
+static bool SwapCode8(uintptr_t site, const uint8_t* from, const uint8_t* to, size_t len) {
+    if ((site & 7) || len > 8) return false;
+    auto p = reinterpret_cast<volatile LONG64*>(site);
+    LONG64 oldValue = *p;
+    uint8_t bytes[8];
+    memcpy(bytes, &oldValue, 8);
+    if (memcmp(bytes, from, len) != 0) return false;
+    memcpy(bytes, to, len);
+    LONG64 newValue;
+    memcpy(&newValue, bytes, 8);
+    DWORD protect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(site), 8, PAGE_EXECUTE_READWRITE, &protect)) return false;
+    LONG64 seen = InterlockedCompareExchange64(p, newValue, oldValue);
+    VirtualProtect(reinterpret_cast<void*>(site), 8, protect, &protect);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(site), 8);
+    return seen == oldValue;
+}
+
+static void DispatchCallBytes(uint8_t out[7]) {
+    out[0] = 0xE8;
+    int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&CharUpdateDispatch) - (addr::CharUpdateCall + 5));
+    memcpy(out + 1, &rel, 4);
+    out[5] = out[6] = 0x90;
 }
 
 static void RequestSpawn() {
@@ -1454,10 +1848,18 @@ static DWORD WINAPI MainThread(LPVOID module) {
     Log(g_hookInstalled ? "[hook] Game-thread hook installed at 0x%08X.\n"
                         : "[hook] Could not install the game-thread hook at 0x%08X. F10 won't work.\n",
         static_cast<unsigned>(addr::FrameHookSite));
+    {
+        uint8_t call[7];
+        DispatchCallBytes(call);
+        g_dispatchInstalled = SwapCode8(addr::CharUpdateCall, kCharUpdateOrig, call, 7);
+        Log(g_dispatchInstalled ? "[hook] Character updates now go through the DLL (0x%08X).\n"
+                                : "[hook] Could not hook the character updates at 0x%08X (unexpected bytes). F5 won't work.\n",
+            static_cast<unsigned>(addr::CharUpdateCall));
+    }
     Log("F9 = ready (lobby, at the title screen: both ready -> countdown -> New Game on GO). "
         "The ghost spawns by itself when your partner is in your room.\n"
-        "F10 = spawn the ghost by hand. F6 = smoothing on/off (to compare). F7 = log Jill vs ghost. "
-        "F8 = record memory for 8 s.\n");
+        "F10 = spawn the ghost by hand. F6 = smoothing on/off (to compare). F5 = freeze enemies on/off (test). "
+        "F7 = log Jill vs ghost. F8 = record memory for 8 s.\n");
 
     // Check the keys every 50 ms; print the state once per second.
     int tick = 0;
@@ -1486,6 +1888,18 @@ static DWORD WINAPI MainThread(LPVOID module) {
                    : "[smooth] Smoothing OFF: the ghost jumps to the newest state (the old way).\n");
         }
         f6WasDown = f6Down;
+        static bool f5WasDown = false;
+        bool f5Down = (GetAsyncKeyState(VK_F5) & 0x8000) != 0;
+        if (f5Down && !f5WasDown) {
+            if (!g_dispatchInstalled) Log("[freeze] The character-update hook isn't installed.\n");
+            else {
+                LONG on = !g_freezeEnemies;
+                InterlockedExchange(&g_freezeEnemies, on);
+                Log(on ? "[freeze] Enemies FROZEN: their update (AI + animation) is skipped. F5 again to release.\n"
+                       : "[freeze] Enemies released.\n");
+            }
+        }
+        f5WasDown = f5Down;
         static bool f7WasDown = false;
         bool f7Down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         if (f7Down && !f7WasDown) DumpCompare();
@@ -1494,7 +1908,11 @@ static DWORD WINAPI MainThread(LPVOID module) {
         bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         if (f8Down && !f8WasDown) RecordRegion(static_cast<HMODULE>(module));
         f8WasDown = f8Down;
-        if (tick % 20 == 0) { PrintState(); PrintNetStatus(); }
+        if (tick % 20 == 0) {
+            PrintState(); PrintNetStatus();
+            LONG frozen = InterlockedExchange(&g_frozenThisFrame, 0);
+            if (g_freezeEnemies) Log("[freeze] %ld enemy updates skipped in the last second.\n", frozen);
+        }
         ++tick;
         Sleep(50);
     }
@@ -1513,6 +1931,18 @@ static DWORD WINAPI MainThread(LPVOID module) {
             safeToFree = false;
             Log("WARNING: could not restore the call at 0x%08X. The DLL stays loaded so the game keeps running.\n",
                 static_cast<unsigned>(addr::FrameHookSite));
+        }
+    }
+    InterlockedExchange(&g_freezeEnemies, 0);
+    if (g_dispatchInstalled) {
+        uint8_t call[7];
+        DispatchCallBytes(call);
+        if (SwapCode8(addr::CharUpdateCall, call, kCharUpdateOrig, 7)) {
+            Log("Character-update hook removed.\n");
+        } else {
+            safeToFree = false;
+            Log("WARNING: could not restore the character updates at 0x%08X. The DLL stays loaded.\n",
+                static_cast<unsigned>(addr::CharUpdateCall));
         }
     }
     InterlockedExchange(&g_mirrorPose, 0);
