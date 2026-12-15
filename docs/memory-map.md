@@ -192,6 +192,11 @@ Copying only +0xA0..+0xA3 crashed the game on the first ghost frame: write to `0
   - +0xE4 = pointer to the current frame's 2-byte entry: the low byte is the keyframe and the high nibble is the event above.
   - It then calls `0x00436B90` or `0x00436570`, probably to set the part rotations. `0x00437040` (158 callers) also sets +0xE4.
   - **The AI picks the animations, so skipping the AI also stops the animation.**
+- **What a character's pose is made of** (inputs of the matrix builder `0x00435580(block, parts, flags, &pos)`, which the loop at `0x0042BAA0` runs for every character):
+  - Block position and angles (+0x6C..+0x70).
+  - Block flags: 0x10 hidden; 0x100000 = vertical scale from +0xD0; 0x80000 and 0x40000 = extra tilt from +0x1BC/+0x1BE. Zombie code sets 0x80000.
+  - Per part: flags bit 0 (off = not drawn), rotation +0x14, offset +0x28.
+  - **Part #0's offset is animated:** `0x00436570` writes its Y (+0x2C) from every keyframe, scaled by block +0x12A (0x1000 = 1.0). It's the hip height, low when lying or kneeling. The other parts' offsets aren't written by that function.
 - **Test 2026-12-14 (03:36 clip + log, `shared-world` build, R10D right after the New Game intro):**
   - **The update hook works.** The game's call at `0x0042B978` now goes to `CharUpdateDispatch`, and nothing changed until F5. With F5, 360 updates a second were skipped (12 enemies x 30 frames), and the zombies froze mid-pose. End restored the original bytes cleanly.
   - **+0xC8 / +0xC9 are the animation and frame (very likely).**
@@ -234,6 +239,10 @@ Our own code, not the game's, but recorded here so the packet layout has one pla
 - Plain Winsock UDP, non-blocking, port from `build\re3coop.ini` (`port=27300`, `peer=IP:port`). `SIO_UDP_CONNRESET` is turned off: otherwise Windows turns an ICMP "port unreachable" from a peer that isn't running yet into a `WSAECONNRESET` error on the next `recvfrom`.
 - All socket work runs on the game thread inside the frame hook (`0x0042B8EA` → `FrameHook`): read every waiting packet, keep the newest, then send one `StatePacket` per gameplay frame (~30/s). No network thread, so no locking against the game.
 - Packets (packed), **version 2** since the `lobby` branch: a 16-byte header (magic `0x4F433352`, version, kind, flags, session id (random per DLL load), sequence number shared by both kinds). Kind 0 = state (522 bytes, game thread, once per gameplay frame): part count, stage, room, X/Y/Z (block +0x34/+0x38/+0x3C), floor (+0x122), angles (+0x6C/+0x6E/+0x70), then 24 part poses of 0x14 bytes from the parts array (+0x108). Kind 1 = lobby (header only, main thread, every 50 ms while our frame hook isn't running: title screen, loading, doors, menus): flags bit 0 = ready, bit 1 = countdown running or GO < 3 s ago. A `CRITICAL_SECTION` keeps the two threads off the socket at the same time. Version 1 (milestone 4 to autoload) had no kind byte and is dropped, with a one-time log line naming the version.
+- **Version 4 (`shared-world` branch, 2026-12-14 evening), on top of version 3 below:**
+  - **State packet** (538 bytes): adds the sender's gameplay frame number, plus the hip offset (part #0 +0x28..+0x33).
+  - **Enemy record** (58 bytes + part rotations): adds the hip offset, a bit per part for "drawn" (part flags bit 0), the pose flags (block flags & 0x1C0010), tilt (+0x1BC/+0x1BE) and vertical scale (+0xD0). The separate hidden byte is gone.
+  - **In step:** enemy packets carry the same frame number as the host's state packet. The client keeps 16 host frames of enemies and shows the enemies of the frame the ghost is showing, so the smoothing covers both.
 - **Version 3 (`shared-world` branch, 2026-12-14):**
   - **Roles:** header flags bit 0x80 on every packet = the sender is the host. Set with `role=host` under `[net]` in re3coop.ini; the default is client. Both or neither host: logged, and no enemy sharing.
   - **Kind 2 = enemies,** host to client, every gameplay frame while the client is in the host's room. Each packet stays under 1200 bytes: a head (stage, room, host frame number, total enemies, records in this packet), then the records.

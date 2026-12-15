@@ -230,6 +230,9 @@ static void MirrorJillPose(uintptr_t ghost) {
         unsigned  gc = Read<uint8_t>(ghost + 0x08);
         if (!jp || !gp || jc > 32 || gc > 32) return;
         unsigned n = jc < gc ? jc : gc;
+        // Hip offset (part #0's translation): animated too, see 0x00436570.
+        if (n) for (unsigned k = 0x28; k < 0x34; k += 4)
+            *reinterpret_cast<volatile uint32_t*>(gp + k) = Read<uint32_t>(jp + k);
         for (unsigned i = 0; i < n; ++i) {
             // Rotation part of the local matrix, +0x14..+0x27.
             for (unsigned k = 0x14; k < 0x28; k += 4)
@@ -255,9 +258,11 @@ static void MirrorJillPose(uintptr_t ghost) {
 
 constexpr uint32_t kPacketMagic   = 0x4F433352; // bytes "R3CO"
 // 2: header with a kind byte; lobby packets. 3: host/client roles and enemy
-// packets (shared-world branch). Builds with another version can't talk to
-// this one (each side drops the other's packets and says so once).
-constexpr uint16_t kPacketVersion = 3;
+// packets (shared-world branch). 4: the whole pose (hip offset, visible parts,
+// pose flags) and a frame number that ties enemies to the host's Jill. Builds
+// with another version can't talk to this one (each side drops the other's
+// packets and says so once).
+constexpr uint16_t kPacketVersion = 4;
 constexpr uint8_t  kKindState     = 0;    // gameplay: Jill's state, every frame
 constexpr uint8_t  kKindLobby     = 1;    // outside gameplay: heartbeat + ready flag
 constexpr uint8_t  kKindEnemies   = 2;    // host, gameplay: its room's enemies, every frame
@@ -299,6 +304,8 @@ struct StatePacket {
     int32_t  x, y, z;        // block +0x34 / +0x38 / +0x3C
     int16_t  floor;          // block +0x122
     int16_t  angles[3];      // block +0x6C / +0x6E / +0x70
+    uint32_t frame;          // the sender's gameplay frame; its enemy packets carry the same one
+    int32_t  root[3];        // part #0 +0x28..+0x33: hip offset, animated (low when kneeling or lying)
     uint8_t  parts[kNetParts][kPartPoseSize];
 };
 struct LobbyPacket {
@@ -312,7 +319,7 @@ struct LobbyPacket {
 struct EnemyPacketHead {
     PacketHeader h;
     int16_t  stage, room;
-    uint32_t hostFrame;      // the host's gameplay frame counter
+    uint32_t hostFrame;      // same number as the host's state packet of this frame
     uint8_t  total;          // enemies the host has in this room
     uint8_t  records;        // records in this packet
 };
@@ -323,14 +330,23 @@ struct EnemyRecord {
     uint8_t  index, type, partCount;
     uint8_t  anim, frame;    // +0xC8 / +0xC9
     uint8_t  state[4];       // +0x04..+0x07
-    uint8_t  hidden;         // flags bit 4
+    uint8_t  unused;
+    uint32_t flags;          // +0x00, only the kPoseFlags bits
+    uint32_t partsShown;     // bit i = part i's flag bit 0 (drawn), e.g. a lost head is off
     int16_t  hp;             // +0xCC
     int16_t  floor;          // +0x122
     int16_t  angles[3];      // +0x6C / +0x6E / +0x70
+    int16_t  tilt[2];        // +0x1BC / +0x1BE, used with the tilt flags
+    int16_t  scaleY;         // +0xD0, used with the scale flag
     int32_t  x, y, z;
+    int32_t  root[3];        // part #0 +0x28..+0x33: hip offset, animated
 };
 #pragma pack(pop)
+static_assert(sizeof(EnemyRecord) == 58 && sizeof(EnemyPacketHead) == 26, "packet layout changed: bump kPacketVersion");
 constexpr int kMaxEnemies      = 40;   // list slots 2..41
+// Character flags the matrix builder 0x00435580 reads: hidden (0x10), tilt
+// (0x40000, 0x80000: +0x1BC/+0x1BE) and vertical scale (0x100000: +0xD0).
+constexpr uint32_t kPoseFlags  = 0x001C0010;
 constexpr int kMaxEnemyParts   = 24;
 constexpr int kMaxDatagram     = 1200; // our packets stay under this
 constexpr int kRecvBufferSize  = 1500;
@@ -365,18 +381,29 @@ static StatePacket g_peer = {};             // their newest state packet
 // copy the host's. Set with role=host in re3coop.ini; default client.
 static bool        g_isHost = false;
 static bool        g_peerIsHost = false;        // their packets carry kFlagFromHost
-// The host's newest enemy data, under g_netLock (written by NetReceive).
+// The host's enemies, one entry per host frame, under g_netLock (written by
+// NetReceive). The ghost plays the host's frames through the smoothing queue,
+// a few frames late; the enemies of a frame are shown together with the
+// host's Jill of that same frame, so a zombie and the Jill it bites stay in
+// step and late packets are smoothed for both.
 struct EnemyMirror {
     EnemyRecord r;
     uint8_t     parts[kMaxEnemyParts][0x14];
+    uint32_t    frame;       // host frame it came from
     bool        have;
 };
-static EnemyMirror g_enemyIn[kMaxEnemies];
-static int16_t     g_enemyInStage = -1, g_enemyInRoom = -1;
-static uint32_t    g_enemyInFrame = 0;
-static int         g_enemyInTotal = 0;
+struct EnemyFrame {
+    bool        used;
+    uint32_t    frame;
+    int16_t     stage, room;
+    int         total;
+    EnemyMirror e[kMaxEnemies];
+};
+constexpr int      kEnemyFrames = 16;           // as many as the state queue
+static EnemyFrame  g_enemyFrames[kEnemyFrames]; // entry = host frame % 16
 static DWORD       g_enemyInTick = 0;
-static bool        g_enemyInNew = false;        // newer than the game thread's copy
+static bool        g_enemyRestart = false;      // new session: forget the shown enemies' frame numbers
+static uint32_t    g_sendFrame = 0;             // our own gameplay frame, game thread
 // For the per-second log: host side sent, client side copied/frozen.
 static volatile LONG g_enemyPacketsSent = 0, g_enemiesSent = 0;
 static volatile LONG g_mirroredCount = 0, g_unmatchedCount = 0, g_mirrorAge = 0;
@@ -577,9 +604,11 @@ static void NetSendLocalState() {
         p.floor = Read<int16_t>(jb + off::Floor);
         p.weapon = Read<uint8_t>(jb + 0x46);
         for (int k = 0; k < 3; ++k) p.angles[k] = Read<int16_t>(jb + 0x6C + k * 2);
+        p.frame = ++g_sendFrame;
         uintptr_t parts = Read<uint32_t>(jb + 0x108);
         unsigned  n     = Read<uint8_t>(jb + 0x08);
         if (!parts || n > 32) n = 0;
+        if (n) for (int k = 0; k < 3; ++k) p.root[k] = Read<int32_t>(parts + 0x28 + k * 4);
         if (n > kNetParts) n = kNetParts;
         p.partCount = static_cast<uint8_t>(n);
         for (unsigned i = 0; i < n; ++i)
@@ -616,13 +645,11 @@ static void NetSendEnemies() {
     size_t used = sizeof(EnemyPacketHead);
     int total = 0;
     ForEachEnemy([&](int, uintptr_t) { ++total; });
-    static uint32_t frameNo = 0;
-    ++frameNo;
     auto startPacket = [&]() {
         memset(head, 0, sizeof(*head));
         head->stage = Read<int16_t>(addr::Stage);
         head->room  = Read<int16_t>(addr::Room);
-        head->hostFrame = frameNo;
+        head->hostFrame = g_sendFrame; // set by NetSendLocalState just before
         head->total = static_cast<uint8_t>(total);
         used = sizeof(EnemyPacketHead);
     };
@@ -646,7 +673,14 @@ static void NetSendEnemies() {
             rec->anim = Read<uint8_t>(block + off::Anim);
             rec->frame = Read<uint8_t>(block + off::Frame);
             for (int k = 0; k < 4; ++k) rec->state[k] = Read<uint8_t>(block + off::State + k);
-            rec->hidden = (Read<uint32_t>(block) & kFlagHidden) ? 1 : 0;
+            rec->unused = 0;
+            rec->flags = Read<uint32_t>(block) & kPoseFlags;
+            rec->partsShown = 0;
+            for (unsigned i = 0; i < n; ++i)
+                if (Read<uint32_t>(parts + i * 0xBC) & 1) rec->partsShown |= 1u << i;
+            for (int k = 0; k < 2; ++k) rec->tilt[k] = Read<int16_t>(block + 0x1BC + k * 2);
+            rec->scaleY = Read<int16_t>(block + 0xD0);
+            for (int k = 0; k < 3; ++k) rec->root[k] = n ? Read<int32_t>(parts + 0x28 + k * 4) : 0;
             rec->hp = Read<int16_t>(block + off::Health);
             rec->floor = Read<int16_t>(block + off::Floor);
             for (int k = 0; k < 3; ++k) rec->angles[k] = Read<int16_t>(block + 0x6C + k * 2);
@@ -672,15 +706,15 @@ static void NetSendEnemies() {
 static void ReceiveEnemies(const uint8_t* data, int size) {
     if (g_isHost || !g_peerIsHost) return;
     auto* head = reinterpret_cast<const EnemyPacketHead*>(data);
-    if (head->stage != g_enemyInStage || head->room != g_enemyInRoom) {
-        // The host is in another room now: forget the old room's enemies.
-        for (auto& e : g_enemyIn) e.have = false;
-        g_enemyInStage = head->stage;
-        g_enemyInRoom = head->room;
-        g_enemyInFrame = 0;
+    EnemyFrame& f = g_enemyFrames[head->hostFrame % kEnemyFrames];
+    if (!f.used || f.frame != head->hostFrame) {
+        f.used = true;
+        f.frame = head->hostFrame;
+        f.stage = head->stage;
+        f.room = head->room;
+        f.total = head->total < kMaxEnemies ? head->total : kMaxEnemies;
+        for (auto& e : f.e) e.have = false;
     }
-    if (static_cast<int32_t>(head->hostFrame - g_enemyInFrame) > 0) g_enemyInFrame = head->hostFrame;
-    g_enemyInTotal = head->total < kMaxEnemies ? head->total : kMaxEnemies;
     size_t at = sizeof(EnemyPacketHead);
     for (int k = 0; k < head->records; ++k) {
         if (at + sizeof(EnemyRecord) > static_cast<size_t>(size)) break;
@@ -689,15 +723,15 @@ static void ReceiveEnemies(const uint8_t* data, int size) {
         size_t partBytes = static_cast<size_t>(rec.partCount) * kPartPoseSize;
         if (rec.partCount > kMaxEnemyParts || at + sizeof(rec) + partBytes > static_cast<size_t>(size)) break;
         if (rec.index < kMaxEnemies) {
-            EnemyMirror& e = g_enemyIn[rec.index];
+            EnemyMirror& e = f.e[rec.index];
             e.r = rec;
             memcpy(e.parts, data + at + sizeof(rec), partBytes);
+            e.frame = head->hostFrame;
             e.have = true;
         }
         at += sizeof(rec) + partBytes;
     }
     g_enemyInTick = GetTickCount();
-    g_enemyInNew = true;
 }
 
 // Reads every packet waiting in the socket and keeps the newest state. Call
@@ -756,6 +790,8 @@ static void NetReceive() {
             g_peerSession = p.h.session;
             g_havePeer = false;
             g_queueCount = 0;
+            for (auto& f : g_enemyFrames) f.used = false; // their frame numbers restart
+            g_enemyRestart = true;
         }
         g_peerKnown = true;
         g_peerSeq = p.h.seq;
@@ -877,30 +913,19 @@ static void SetGhostHidden(uintptr_t ghost, bool hidden) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-// Ghost update with the network on:
-// - peer in our room, state packets arriving: visible, shows the newest state;
-// - no state for 2 s while the peer was in our room (a door animation or a
-//   menu on the other PC, where its frame hook doesn't run): visible, frozen;
-// - hidden when: nothing received yet; the peer is in another room; no
-//   packets at all for 10 s (other game closed); or only heartbeats and no
-//   gameplay for 60 s (they're at the title screen or paused for long).
-// The hidden bit is set every frame, not only on a status change, because a
-// respawned ghost starts hidden (see DoSpawnOnGameThread).
-static void ApplyPeerState(uintptr_t ghost) {
-    // The state to show this frame comes out of the smoothing queue. Take it
-    // under the lock: our main thread may be receiving right now.
-    static StatePacket peer = {};      // what the ghost shows (game thread)
-    static bool  haveShown = false;
-    static int   stillRun = 0;         // frames in a row with nothing to show
-    static DWORD lastApply = 0;
-    DWORD now = GetTickCount();
-    bool resumed = now - lastApply > 500; // our game was paused (door, menu)
-    lastApply = now;
+// The partner state shown this frame, for the ghost and (on the client) the
+// host's enemies. Game thread.
+static StatePacket g_shown = {};
+static bool        g_haveShown = false;
 
-    EnterCriticalSection(&g_netLock);
-    bool  have      = g_havePeer;
-    DWORD seenTick  = g_peerSeenTick;
-    DWORD stateTick = g_peerStateTick;
+// Game thread, with g_netLock held, once per gameplay frame after NetReceive:
+// takes the state to show this frame out of the smoothing queue.
+static void PlayNextPeerState(DWORD now) {
+    static int   stillRun = 0;         // frames in a row with nothing to show
+    static DWORD lastPlay = 0;
+    bool resumed = now - lastPlay > 500; // our game was paused (door, menu)
+    lastPlay = now;
+
     // Smoothing on: play one state per frame and keep the rest in reserve,
     // up to the target + 1 (room for one early packet). More than that means
     // a backlog after our own pause, or the other PC running slightly faster:
@@ -919,22 +944,43 @@ static void ApplyPeerState(uintptr_t ghost) {
         else deepFrames = 0;
     }
     if (take > 0) {
-        peer = g_stateQueue[(g_queueHead + take - 1) % kStateQueueLen];
-        haveShown = true;
+        g_shown = g_stateQueue[(g_queueHead + take - 1) % kStateQueueLen];
+        g_haveShown = true;
         g_queueHead = (g_queueHead + take) % kStateQueueLen;
         g_queueCount -= take;
     }
-    LeaveCriticalSection(&g_netLock);
-    if (!have) haveShown = false; // new session: the old state means nothing
+    if (!g_havePeer) g_haveShown = false; // new session: the old state means nothing
 
     // Count what the ghost did. A wait of 15+ frames is the partner pausing.
     if (resumed) stillRun = 0;
-    else if (take == 0) { if (haveShown) ++stillRun; }
+    else if (take == 0) { if (g_haveShown) ++stillRun; }
     else {
         if (stillRun > 0 && stillRun < 15) InterlockedExchangeAdd(&g_ghostStill, stillRun);
         stillRun = 0;
         if (take > 1) InterlockedExchangeAdd(&g_ghostSkipped, take - 1);
     }
+}
+
+// Ghost update with the network on:
+// - peer in our room, state packets arriving: visible, shows the newest state;
+// - no state for 2 s while the peer was in our room (a door animation or a
+//   menu on the other PC, where its frame hook doesn't run): visible, frozen;
+// - hidden when: nothing received yet; the peer is in another room; no
+//   packets at all for 10 s (other game closed); or only heartbeats and no
+//   gameplay for 60 s (they're at the title screen or paused for long).
+// The hidden bit is set every frame, not only on a status change, because a
+// respawned ghost starts hidden (see DoSpawnOnGameThread).
+static void ApplyPeerState(uintptr_t ghost) {
+    // PlayNextPeerState picked this frame's state already; the ticks come
+    // under the lock, our main thread may be receiving right now.
+    const StatePacket& peer = g_shown;
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_netLock);
+    bool  have      = g_havePeer;
+    bool  haveShown = g_haveShown;
+    DWORD seenTick  = g_peerSeenTick;
+    DWORD stateTick = g_peerStateTick;
+    LeaveCriticalSection(&g_netLock);
 
     enum { kShowing, kNoData, kGone, kOtherRoom, kIdle, kStale };
     static int lastStatus = -1;
@@ -973,6 +1019,8 @@ static void ApplyPeerState(uintptr_t ghost) {
         unsigned  gc = Read<uint8_t>(ghost + 0x08);
         if (!gp || gc > 32) return;
         unsigned n = peer.partCount < gc ? peer.partCount : gc;
+        if (n) for (int k = 0; k < 3; ++k)
+            *reinterpret_cast<volatile int32_t*>(gp + 0x28 + k * 4) = peer.root[k];
         for (unsigned i = 0; i < n; ++i)
             memcpy(reinterpret_cast<void*>(gp + i * 0xBC + 0x14), peer.parts[i], kPartPoseSize);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1371,8 +1419,9 @@ static bool GhostUpdateSlotFree() {
 // It never goes back to its own AI in that room, not even when the host's
 // data stops (host paused or gone): its AI would resume from the host's
 // state, which its own setup never prepared. A new room starts fresh.
-static EnemyMirror g_enemyMirror[kMaxEnemies]; // copy of g_enemyIn for this frame
-static int     g_mirrorTotal = 0;              // enemies the host has in this room
+static EnemyMirror g_enemyMirror[kMaxEnemies]; // each enemy as shown this frame
+static int      g_mirrorTotal = 0;             // enemies the host has in this room
+static uint32_t g_mirrorTotalFrame = 0;        // host frame that count is from
 static bool    g_mirrorOn = false;             // mirroring in the current room
 static int16_t g_mirrorStage = -1, g_mirrorRoom = -1;
 // What we last wrote into each enemy. If its health or state differs next
@@ -1389,16 +1438,36 @@ static void UpdateEnemyMirror(DWORD now) {
         g_mirrorStage = st;
         g_mirrorRoom = rm;
         g_mirrorTotal = 0;
+        g_mirrorTotalFrame = 0;
         for (auto& e : g_enemyMirror) e.have = false;
         memset(g_written, 0, sizeof(g_written));
         memset(g_mismatchLogged, 0, sizeof(g_mismatchLogged));
     }
-    if (g_isHost || !g_peerIsHost || g_enemyInStage != st || g_enemyInRoom != rm) return;
-    if (g_enemyInNew) {
-        memcpy(g_enemyMirror, g_enemyIn, sizeof(g_enemyMirror));
-        g_mirrorTotal = g_enemyInTotal;
-        g_enemyInNew = false;
+    if (g_enemyRestart) {
+        // The host's game restarted and counts its frames from 1 again.
+        g_enemyRestart = false;
+        g_mirrorTotalFrame = 0;
+        for (auto& e : g_enemyMirror) e.have = false;
     }
+    if (g_isHost || !g_peerIsHost || !g_haveShown) return;
+    // Everything up to the host frame the ghost shows now, oldest first. An
+    // enemy whose packet got lost keeps its last data.
+    bool any = false;
+    for (uint32_t k = kEnemyFrames; k-- > 0;) {
+        uint32_t frame = g_shown.frame - k;
+        const EnemyFrame& f = g_enemyFrames[frame % kEnemyFrames];
+        if (!f.used || f.frame != frame || f.stage != st || f.room != rm) continue;
+        any = true;
+        if (g_mirrorTotalFrame == 0 || static_cast<int32_t>(frame - g_mirrorTotalFrame) > 0) {
+            g_mirrorTotal = f.total;
+            g_mirrorTotalFrame = frame;
+        }
+        for (int i = 0; i < kMaxEnemies; ++i) {
+            EnemyMirror& m = g_enemyMirror[i];
+            if (f.e[i].have && (!m.have || static_cast<int32_t>(frame - m.frame) > 0)) m = f.e[i];
+        }
+    }
+    if (!any) return;
     InterlockedExchange(&g_mirrorAge, static_cast<LONG>(now - g_enemyInTick));
     if (!g_mirrorOn && now - g_enemyInTick < 500) {
         g_mirrorOn = true;
@@ -1459,13 +1528,25 @@ static bool MirrorEnemy(uintptr_t block) {
             for (int k = 0; k < 4; ++k) w8(off::State + k, e.r.state[k]);
         w8(off::Anim, e.r.anim);
         w8(off::Frame, e.r.frame);
-        SetGhostHidden(block, e.r.hidden != 0); // the game's hidden bit, same as the host's
+        // Pose flags: hidden, tilt (lying on a slope), vertical scale.
+        uint32_t flags = Read<uint32_t>(block);
+        uint32_t want = (flags & ~kPoseFlags) | (e.r.flags & kPoseFlags);
+        if (want != flags) w32(0, static_cast<int32_t>(want));
+        for (int k = 0; k < 2; ++k) w16(0x1BC + k * 2, e.r.tilt[k]);
+        w16(0xD0, e.r.scaleY);
         uintptr_t parts = Read<uint32_t>(block + 0x108);
         unsigned n = Read<uint8_t>(block + off::Parts);
         if (parts && n <= kMaxEnemyParts) {
             if (e.r.partCount < n) n = e.r.partCount;
-            for (unsigned i = 0; i < n; ++i)
-                memcpy(reinterpret_cast<void*>(parts + i * 0xBC + 0x14), e.parts[i], kPartPoseSize);
+            if (n) for (int k = 0; k < 3; ++k)
+                *reinterpret_cast<volatile int32_t*>(parts + 0x28 + k * 4) = e.r.root[k];
+            for (unsigned i = 0; i < n; ++i) {
+                uintptr_t part = parts + i * 0xBC;
+                memcpy(reinterpret_cast<void*>(part + 0x14), e.parts[i], kPartPoseSize);
+                uint32_t pf = Read<uint32_t>(part);
+                uint32_t pw = (pf & ~1u) | ((e.r.partsShown >> i) & 1u);
+                if (pw != pf) *reinterpret_cast<volatile uint32_t*>(part) = pw;
+            }
         }
         w.valid = true;
         w.hp = Read<int16_t>(block + off::Health);
@@ -1493,6 +1574,7 @@ static void __cdecl FrameHook() {
         NetReceive();
         NetSendLocalState();
         CountNewStates();
+        PlayNextPeerState(now);
         peerHere = g_havePeer && now - g_peerStateTick < kPeerStaleMs &&
                    g_peer.stage == Read<int16_t>(addr::Stage) && g_peer.room == Read<int16_t>(addr::Room);
         // Host: the client is in our room, so send it our enemies.
